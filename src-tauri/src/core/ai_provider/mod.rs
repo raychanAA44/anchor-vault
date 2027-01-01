@@ -281,6 +281,36 @@ pub fn assert_privacy_mask_allows_provider(
     Ok(())
 }
 
+/// 判断模型 ID 是否为 Step-5 系列（兼容官方 `step-5` 与聚合前缀 `step/step-5`）。
+pub fn is_step5_model(model_id: &str) -> bool {
+    let normalized = model_id.trim().to_ascii_lowercase();
+    let tail = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    tail == "step-5"
+        || tail == "step5"
+        || tail.starts_with("step-5-")
+        || tail.starts_with("step-5.")
+}
+
+/// 当未绑定金库凭据且目标为 Step-5 模型或 StepFun 端点时，允许从进程环境变量 `STEP_API_KEY` 只读回退。
+/// 密钥仅驻留 `Zeroizing<String>` 并在构造报文后立刻清零，绝不写入数据库、前端或代码仓。
+pub fn resolve_step5_env_credential(
+    model_id: &str,
+    host: &str,
+) -> Option<(Zeroizing<String>, String)> {
+    let host_lc = host.trim().to_ascii_lowercase();
+    if !is_step5_model(model_id) && host_lc != "api.stepfun.ai" {
+        return None;
+    }
+    let raw = std::env::var("STEP_API_KEY").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let secret = Zeroizing::new(trimmed.to_string());
+    let fp = compute_credential_sha256_12(secret.as_str());
+    Some((secret, fp))
+}
+
 /// 从 Vault ColdStore 按 `credential_entity_id` 瞬时解密 API Key（依次尝试 ApiKey -> OauthToken -> Password）。
 pub fn resolve_provider_credential(
     session: &VaultSession,
@@ -344,7 +374,7 @@ pub fn build_protocol_http_request(
             } else {
                 format!("{base_path}/chat/completions")
             };
-            let body = json!({
+            let mut body = json!({
                 "model": model_id,
                 "stream": false,
                 "max_tokens": max_tokens,
@@ -353,6 +383,9 @@ pub fn build_protocol_http_request(
                     { "role": "user", "content": user_prompt }
                 ]
             });
+            if is_step5_model(model_id) {
+                body["reasoning_effort"] = json!("low");
+            }
             let auth = api_key
                 .filter(|k| !k.is_empty())
                 .map(|k| format!("Authorization: Bearer {k}\r\n"))
@@ -905,9 +938,21 @@ pub fn prepare_provider_invocation(
     // 3. 每日 Token 预算软上限校验
     enforce_daily_token_budget(session, provider, now_ms, session_id)?;
 
-    // 4. 运行时凭据自引用解密（Zeroizing 内存态，组装报文后立刻清零）
-    let (api_key_zeroizing, cred_fp) =
-        resolve_provider_credential(session, provider.credential_entity_id.as_deref())?;
+    // 4. 运行时凭据自引用解密（Zeroizing 内存态，组装报文后立刻清零）；
+    //    若未绑定金库凭据且命中 Step-5，则只读回退环境变量 STEP_API_KEY。
+    let (api_key_zeroizing, cred_fp) = {
+        let (vault_key, vault_fp) =
+            resolve_provider_credential(session, provider.credential_entity_id.as_deref())?;
+        if vault_key.is_some() {
+            (vault_key, vault_fp)
+        } else if let Some((env_key, env_fp)) =
+            resolve_step5_env_credential(&provider.model_id, &endpoint.host)
+        {
+            (Some(env_key), Some(env_fp))
+        } else {
+            (None, None)
+        }
+    };
 
     // 5. Airlock 双向占位脱敏（注入活跃邮件 OTP）
     let active_otps = airlock::collect_active_mail_otps(session, now_ms);
@@ -1209,5 +1254,119 @@ mod r4_14_cloud_guard_tests {
             None,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn step5_openai_compat_request_sets_low_reasoning_effort_and_budget() {
+        assert!(is_step5_model("step-5"));
+        assert!(is_step5_model("step/step-5"));
+        assert!(is_step5_model("STEP-5"));
+        assert!(!is_step5_model("gpt-4o-mini"));
+
+        let wire = build_protocol_http_request(
+            AiProviderProtocol::OpenaiCompat,
+            "api.stepfun.ai",
+            443,
+            "/v1",
+            "step-5",
+            "You are a vault risk analyst.",
+            "weak=2 reused=3 totp_missing=4",
+            256,
+            Some("test-placeholder-token"),
+        )
+        .expect("build step-5 request");
+
+        let wire_str = wire.as_str();
+        assert!(wire_str.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+        assert!(wire_str.contains("Authorization: Bearer test-placeholder-token\r\n"));
+        let (_, json_body) = wire_str.split_once("\r\n\r\n").expect("http body");
+        let parsed: serde_json::Value = serde_json::from_str(json_body).expect("valid json body");
+        assert_eq!(parsed["model"], "step-5");
+        assert_eq!(parsed["max_tokens"], 256);
+        assert_eq!(parsed["reasoning_effort"], "low");
+        assert_eq!(parsed["stream"], false);
+    }
+
+    #[test]
+    #[ignore = "live Step-5 risk-analysis smoke test; requires STEP_API_KEY env var"]
+    fn live_step5_risk_analysis_smoke() {
+        let base_url = std::env::var("STEP_BASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "https://api.stepfun.ai/v1".to_string());
+        let model_id = std::env::var("STEP_MODEL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "step-5".to_string());
+        assert!(
+            std::env::var("STEP_API_KEY")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false),
+            "STEP_API_KEY must be set to run live_step5_risk_analysis_smoke"
+        );
+
+        let endpoint = parse_and_validate_endpoint(AiProviderProtocol::OpenaiCompat, &base_url)
+            .expect("validate step-5 https endpoint");
+        let (api_key, cred_fp) = resolve_step5_env_credential(&model_id, &endpoint.host)
+            .expect("resolve STEP_API_KEY from env");
+
+        // Airlock 脱敏验证：即使输入含疑似密料也先经 L2 气闸剥离，且只发脱敏聚合风险摘要
+        let raw_summary = "Vault risk summary (sanitized): weak_passwords=2, reused_passwords=3, expiring_30d=1, totp_missing=4, nhi_scope_drifted=1, sample_leak=sk-proj-99887766554433221100";
+        let (sanitized_user, redaction_map) = airlock_session::tokenize_for_l2::<&str>(raw_summary, &[]);
+        assert!(
+            !sanitized_user.contains("sk-proj-99887766554433221100"),
+            "airlock must redact secret before outbound Step-5 call"
+        );
+        let redacted_count = redaction_map.len();
+
+        let sys_prompt = "You are Anchor Vault's offline-first security advisor. Reply in concise Chinese with 3 numbered action items (<= 100 chars total). Never ask for raw secrets.";
+        let wire = build_protocol_http_request(
+            AiProviderProtocol::OpenaiCompat,
+            &endpoint.host,
+            endpoint.port,
+            &endpoint.base_path,
+            &model_id,
+            sys_prompt,
+            &sanitized_user,
+            256,
+            Some(api_key.as_str()),
+        )
+        .expect("build live Step-5 wire");
+        drop(api_key);
+
+        let proxy_url = std::env::var("STEP_PROXY_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let proxy_mode = if proxy_url.is_some() {
+            AiProxyMode::HttpConnect
+        } else {
+            AiProxyMode::Direct
+        };
+
+        let start = std::time::Instant::now();
+        let raw_resp = send_ai_http_request(
+            &endpoint,
+            proxy_mode,
+            proxy_url.as_deref(),
+            Duration::from_secs(45),
+            &wire,
+        )
+        .expect("Step-5 HTTPS call failed");
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let (content, prompt_tok, completion_tok, total_tok) =
+            parse_protocol_response(AiProviderProtocol::OpenaiCompat, &raw_resp)
+                .expect("parse Step-5 response");
+        assert!(!content.trim().is_empty(), "Step-5 returned empty content");
+
+        println!("STEP5_LIVE_OK=true");
+        println!("STEP5_MODEL={model_id}");
+        println!("STEP5_CRED_FP={cred_fp}");
+        println!("STEP5_AIRLOCK_REDACTED={redacted_count}");
+        println!("STEP5_LATENCY_MS={latency_ms}");
+        println!("STEP5_TOKENS=prompt:{prompt_tok},completion:{completion_tok},total:{total_tok}");
+        println!("STEP5_CONTENT_BEGIN");
+        println!("{content}");
+        println!("STEP5_CONTENT_END");
     }
 }

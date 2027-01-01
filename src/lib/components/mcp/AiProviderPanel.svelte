@@ -139,6 +139,28 @@
     }
   }
 
+  function isStep5ModelId(modelId: string): boolean {
+    const tail = modelId.trim().toLowerCase().split("/").pop() ?? "";
+    return tail === "step-5" || tail === "step5" || tail.startsWith("step-5-") || tail.startsWith("step-5.");
+  }
+
+  function applyStep5Preset(): void {
+    editingId = null;
+    formName = "Step-5 (StepFun)";
+    formProtocol = "openai_compat";
+    formBaseUrl = "https://api.stepfun.ai/v1";
+    formModelId = "step-5";
+    formFastModelId = "";
+    formCredentialEntityId = "";
+    formProxyMode = "direct";
+    formProxyUrl = "";
+    formDailyTokenLimit = "2000";
+    formIsDefault = true;
+    formEnabled = true;
+    formSyncScope = "local_only";
+    showForm = true;
+  }
+
   function resetForm(): void {
     editingId = null;
     formName = "";
@@ -224,6 +246,7 @@
         credential_entity_id: formCredentialEntityId.trim() || null,
         proxy_mode: formProxyMode,
         proxy_url: formProxyMode === "http_connect" ? formProxyUrl.trim() || null : null,
+        max_tokens: isStep5ModelId(modelId) ? 256 : undefined,
         daily_token_limit: limitNum,
         is_default: formIsDefault,
         enabled: formEnabled,
@@ -424,6 +447,16 @@
       >
         {showForm ? (zh ? "取消" : "Cancel") : zh ? "新增模型" : "Add Provider"}
       </button>
+      {#if !showForm}
+        <button
+          type="button"
+          class="btn btn-xs"
+          disabled={fullMaskBlocked}
+          onclick={applyStep5Preset}
+        >
+          Step-5
+        </button>
+      {/if}
     </div>
   </header>
 

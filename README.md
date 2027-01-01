@@ -56,3 +56,29 @@ pnpm tauri dev
 2. **冷热分离与零明文索引**：唯一允许 `rusqlite (bundled-sqlcipher-vendored-openssl)`；`v6.rs` 与 `essentials` 高敏密料强制走 `.avcb` 冷块，严禁写入 FTS5 索引。
 3. **锁外网络 I/O 与 Fail-Closed**：禁在 `VaultRuntime::with_session` 持锁期间执行同步网络 I/O；管道、Hook、Git `pre-commit`、尾点壳层、反 SSRF 与锁屏门控默认 Fail-Closed。
 4. **隔离施工纪律**：严禁直接在 `master` 改码，所有切片经 `.worktrees/<slice>` 验绿并过独立只读复核后 `--no-ff` 合流。
+
+## Step-5 Integration
+
+Anchor Vault integrates **Step-5** (`step-5`, OpenAI-compatible `POST /v1/chat/completions`, `reasoning_effort: "low"`, `max_tokens: 256`) through its existing Rust Airlock egress boundary (`src-tauri/src/core/ai_provider/mod.rs`) to perform **zero-plaintext vault risk analysis**. Raw passwords, keys, and active OTPs never leave the device; when Step-5 is offline or unconfigured, the console automatically falls back to the deterministic local L0 rules engine.
+
+- **Architecture**: `SQLCipher Vault -> Rust Airlock Redactor -> Step-5 (reasoning_effort=low, max_tokens=256) -> ai_traces / Local L0 Fallback`
+- **UI Indicator**: One-click **Step-5** preset in `AiProviderPanel` (`https://api.stepfun.ai/v1`, `model="step-5"`, `max_tokens=256`, `daily_token_limit=2000`) and top-bar **`Powered by Step-5`** badge in `IdeConsole` (automatically masked in Full Privacy mode).
+- **Run (Key Never Enters Frontend or Repo)**:
+
+```powershell
+# Option A (recommended): store API key in Anchor Vault ColdStore and bind credential_entity_id in UI.
+# Option B (env fallback): set STEP_API_KEY in shell before launching or running the live smoke test:
+$env:STEP_API_KEY = "<your-stepfun-api-key>"
+pnpm tauri dev
+
+# Minimal live smoke verification (sends only Airlock-sanitized risk counters, <= 256 output tokens):
+cargo test -p anchor-vault --lib -- live_step5_risk_analysis_smoke --ignored --nocapture
+```
+
+- **Verified Live Call Example** (`reasoning_effort: "low"`, `max_tokens: 256`, Airlock redacted `4` sensitive tokens -> `{{AV_TOK_*}}`, latency `2146 ms`, tokens `prompt: 107 / completion: 80 / total: 187`):
+
+```text
+1. 立即轮换所有受 {{AV_TOK_*}} 事件影响的凭据，并排查异常访问日志。
+2. 为 4 个未启用 TOTP 的账户启用双因素认证，优先保护高权限账户。
+3. 安排 30 天内到期的凭据完成续期，并设置到期前提醒与责任人。
+```

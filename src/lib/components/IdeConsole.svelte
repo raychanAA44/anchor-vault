@@ -960,8 +960,13 @@
     />
     <div class="ide-bar-right">
       {#if activeAiProvider}
+        {@const isStep5Active = /(^|\/)step-?5($|[-.])/i.test(activeAiProvider.model_id.trim())}
         <span class="probe-badge f-mono">
-          {activeAiProvider.name} · {fullMaskBlocked && !isLoopbackAiProvider(activeAiProvider.protocol, activeAiProvider.base_url) ? "••••••" : activeAiProvider.model_id}
+          {fullMaskBlocked && !isLoopbackAiProvider(activeAiProvider.protocol, activeAiProvider.base_url)
+            ? `${activeAiProvider.name} · ••••••`
+            : isStep5Active
+              ? "Powered by Step-5"
+              : `${activeAiProvider.name} · ${activeAiProvider.model_id}`}
         </span>
       {:else if vaultStore.ollamaProbe}
         {@const probe = vaultStore.ollamaProbe}
