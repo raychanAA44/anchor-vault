@@ -44,6 +44,7 @@
 
   $effect(() => {
     if (isFullMask && showPwdPlain) showPwdPlain = false;
+    if (isFullMask && showTotpSeedPlain) showTotpSeedPlain = false;
   });
 
   $effect(() => {
@@ -77,6 +78,8 @@
   let loginIdentifier = $state("");
   let passwordValue = $state("");
   let showPwdPlain = $state(false);
+  let totpSeedInput = $state("");
+  let showTotpSeedPlain = $state(false);
   let ssoParentId = $state("");
   let extraExpanded = $state(false);
   let paymentMethodId = $state("");
@@ -204,6 +207,8 @@
     paySummaryValid = false;
     passwordValue = "";
     showPwdPlain = false;
+    totpSeedInput = "";
+    showTotpSeedPlain = false;
     ssoParentId = ssoCandidates[0]?.id ?? "";
 
     if (ctx.prefillPlatformId) {
@@ -271,6 +276,20 @@
     passwordValue = generatePasswordForPlatform(selectedSpec?.id ?? "custom");
   }
 
+  // Tauri IpcError 是普通对象 { code, message, detail }，String(err) 只会得到 [object Object]。
+  function formatIpcError(err: unknown): string {
+    if (err instanceof Error && err.message) return err.message;
+    if (typeof err === "string" && err.trim()) return err;
+    if (err && typeof err === "object") {
+      const e = err as { message?: unknown; code?: unknown; detail?: unknown };
+      const parts = [e.message, e.code, e.detail].filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      );
+      if (parts.length) return parts.join(" · ");
+    }
+    return "";
+  }
+
   async function handleSave(): Promise<void> {
     if (saving) return;
     const name = (selectedSpec?.display_name ?? customName).trim();
@@ -294,6 +313,7 @@
         auth_provider_account_id: authMethod === "sso" ? ssoParentId : undefined,
         login_identifier: loginIdentifier,
         password_value: authMethod === "password" ? passwordValue : undefined,
+        totp_seed_input: totpSeedInput.trim() || undefined,
         original_login_id: originalLoginId || undefined,
         payment_method_id: paymentMethodId || undefined,
         billing:
@@ -308,9 +328,11 @@
       });
       const profName = vaultStore.profiles.find((p) => p.id === targetProfileId)?.name ?? "";
       showToast(zh ? `已保存 ${name} 至 ${profName}` : `Saved ${name} to ${profName}`);
+      totpSeedInput = "";
+      showTotpSeedPlain = false;
       closeQuickAdd();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err ?? "");
+      const msg = formatIpcError(err);
       saveError = zh
         ? `保存失败：${msg || "请检查金库解锁状态后重试"}`
         : "Save failed; verify vault is unlocked and retry";
@@ -598,17 +620,8 @@
                 <div class="qa-pwd-preview-wrap">
                   {#if appState.maskingMode === "full" || appState.mask}
                     <input class="qa-input f-mono" type="password" value={passwordValue} readonly data-qa-pwd-input />
-                  {:else if showPwdPlain && !isFullMask}
-                    <input class="qa-input f-mono" type="text" bind:value={passwordValue} data-qa-pwd-input />
                   {:else}
-                    <input
-                      class="qa-input f-mono"
-                      type="text"
-                      value={formatMaskedValue(passwordValue, "password", appState.maskingMode)}
-                      onfocus={() => { if (!isFullMask) showPwdPlain = true; }}
-                      readonly
-                      data-qa-pwd-input
-                    />
+                    <input class="qa-input f-mono" type={showPwdPlain ? "text" : "password"} bind:value={passwordValue} data-qa-pwd-input />
                   {/if}
                 </div>
                 {#if pwdValidation}
@@ -623,6 +636,31 @@
                 {/if}
               </div>
             {/if}
+
+            <div class="qa-field">
+              <div class="qa-field-hd">
+                <span>{zh ? "动态验证码种子（TOTP · 可选）" : "TOTP Seed (Optional)"}</span>
+                <div class="qa-quick-chips">
+                  <button
+                    type="button"
+                    class="qa-mini-chip"
+                    disabled={isFullMask || appState.mask}
+                    aria-label={zh ? "显隐 TOTP 种子" : "Toggle TOTP seed visibility"}
+                    onclick={() => { if (!isFullMask && !appState.mask) showTotpSeedPlain = !showTotpSeedPlain; }}
+                  >
+                    <VaultIcon name={showTotpSeedPlain && !isFullMask && !appState.mask ? "eye_off" : "eye"} size={11} />
+                  </button>
+                </div>
+              </div>
+              <input
+                class="qa-input f-mono"
+                type={showTotpSeedPlain && !isFullMask && !appState.mask ? "text" : "password"}
+                bind:value={totpSeedInput}
+                disabled={isFullMask || appState.mask}
+                placeholder={zh ? "Base32 密钥（可选，例 JBSWY3DPEHPK3PXP）" : "Base32 secret (optional, e.g. JBSWY3DPEHPK3PXP)"}
+                data-qa-totp-seed-input
+              />
+            </div>
           {/if}
 
           <!-- 可选扩展默认折叠（防平铺） -->

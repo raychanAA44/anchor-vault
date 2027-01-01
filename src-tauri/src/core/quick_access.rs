@@ -273,10 +273,24 @@ pub fn parse_hotkey(raw: &str) -> Result<ParsedHotkey, IpcError> {
     canonical_parts.push(key_label);
     Ok(ParsedHotkey { modifiers: mods, vk, canonical: canonical_parts.join("+") })
 }
+
+/// 前景窗口 PID 是否为本进程（捕获阶段过滤自身窗口，避免自身成为自动键入目标）。
+pub(crate) fn pid_is_self(pid: u32) -> bool {
+    pid != 0 && pid == std::process::id()
+}
+
 #[cfg(windows)]
 pub fn capture_foreground_hwnd() {
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let hwnd = unsafe { GetForegroundWindow() };
+    if !hwnd.0.is_null() {
+        let mut pid: u32 = 0;
+        let owner_thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if owner_thread_id != 0 && pid_is_self(pid) {
+            // 自身窗口（主窗/快取窗）不写入：保留先前捕获的外部目标，未捕获则保持 0（无目标）。
+            return;
+        }
+    }
     PREV_FOREGROUND_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 }
 
@@ -2020,6 +2034,15 @@ mod tests {
 
         assert!(decide_auto_type_target_guard(true, false, true, false, false, false).is_ok());
         assert!(decide_auto_type_target_guard(true, false, true, true, true, false).is_ok());
+    }
+
+    #[test]
+    fn capture_foreground_pid_filter_rejects_self_and_zero() {
+        assert!(pid_is_self(std::process::id()));
+        assert!(!pid_is_self(0));
+        let own = std::process::id();
+        let other = if own == u32::MAX { 1 } else { own + 1 };
+        assert!(!pid_is_self(other));
     }
 
     #[test]
