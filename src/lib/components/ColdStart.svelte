@@ -459,6 +459,20 @@
     wipeSecrets();
   });
 
+  // Tauri IpcError 是普通对象 { code, message, detail }，String(err) 只会得到 [object Object]。
+  function formatIpcError(err: unknown): string {
+    if (err instanceof Error && err.message) return err.message;
+    if (typeof err === "string" && err.trim()) return err;
+    if (err && typeof err === "object") {
+      const e = err as { message?: unknown; code?: unknown; detail?: unknown };
+      const parts = [e.message, e.code, e.detail].filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      );
+      if (parts.length) return parts.join(" · ");
+    }
+    return "";
+  }
+
   async function handleStep1Next() {
     forgeError = null;
     setMaskingMode(chosenMaskMode);
@@ -505,7 +519,7 @@
         }
         transitionStep(2);
       } catch (err) {
-        forgeError = err instanceof Error ? err.message : String(err);
+        forgeError = formatIpcError(err) || "锻造主密钥失败，请重试";
       } finally {
         forging = false;
       }
@@ -536,7 +550,7 @@
       });
     } catch (err) {
       completing = false;
-      const msg = err instanceof Error ? err.message : String(err ?? "");
+      const msg = formatIpcError(err);
       forgeError = zh ? `快配写入失败：${msg}` : "Quick setup failed to save; please retry";
       showToast(forgeError);
       return;

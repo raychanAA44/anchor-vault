@@ -3539,6 +3539,7 @@ export interface QuickAddAccountInput {
   auth_provider_account_id?: string;
   login_identifier?: string;
   password_value?: string;
+  totp_seed_input?: string;
   original_login_id?: string;
   backup_codes?: BackupRecoveryCode[];
   payment_method_id?: string;

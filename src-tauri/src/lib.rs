@@ -1003,7 +1003,14 @@ fn init_webview_sessions_root(local_dir: &std::path::Path) -> PathBuf {
                 if keep_name.as_deref() == Some(entry.file_name().as_os_str()) {
                     continue;
                 }
-                let _ = std::fs::remove_dir_all(entry.path());
+                // 洁净重启子进程与父进程退出存在时间窗：对旧会话目录最多 10 次 x 300ms 重试删除。
+                let path = entry.path();
+                for _ in 0..10 {
+                    if !path.exists() || std::fs::remove_dir_all(&path).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
             }
         }
         if legacy_eb.exists() {
@@ -1106,6 +1113,43 @@ pub(crate) fn schedule_locked_webview_recycle(app: tauri::AppHandle) {
             WEBVIEW_RECYCLE_IN_PROGRESS.store(false, Ordering::SeqCst);
             return;
         };
+
+        // D1 洁净进程重启主路径（Windows）：旧进程退出时由内核物理销毁整个地址空间，
+        // 清除绕过 Rust global_allocator 的 COM/OLE 堆 UTF-16LE 明文残留。失败则无损回退下方进程内重建。
+        #[cfg(windows)]
+        if std::env::var_os("ANCHOR_VAULT_DISABLE_LOCK_RESPAWN").is_none() {
+            std::thread::sleep(Duration::from_millis(250));
+            let spawn_visible =
+                should_show || SHOW_REQUESTED_DURING_RECYCLE.swap(false, Ordering::SeqCst);
+            crate::core::native_bridge::single_instance::release_desktop_single_instance();
+            let spawned = match std::env::current_exe() {
+                Ok(exe) => {
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg("--locked-respawn");
+                    if !spawn_visible {
+                        cmd.arg("--start-hidden");
+                    }
+                    cmd.spawn().is_ok()
+                }
+                Err(_) => false,
+            };
+            if spawned {
+                SHOW_REQUESTED_DURING_RECYCLE.store(false, Ordering::SeqCst);
+                RECYCLE_DESTROYING_MAIN.store(false, Ordering::SeqCst);
+                WEBVIEW_RECYCLE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    std::process::exit(0);
+                });
+                app.exit(0);
+                return;
+            }
+            // 派生失败：重新持有单实例互斥量，并恢复显示请求后回退进程内重建。
+            let _ = crate::core::native_bridge::single_instance::acquire_desktop_single_instance();
+            if spawn_visible && !should_show {
+                SHOW_REQUESTED_DURING_RECYCLE.store(true, Ordering::SeqCst);
+            }
+        }
 
         // 等待旧 ICoreWebView2Controller / Environment 析构并释放旧 msedgewebview2.exe 进程树。
         std::thread::sleep(Duration::from_millis(350));
@@ -1455,14 +1499,28 @@ mod win32_session {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_launch_options(false, false)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+pub fn run_with_launch_options(locked_respawn: bool, start_hidden: bool) {
     #[cfg(windows)]
-    if !crate::core::native_bridge::single_instance::acquire_desktop_single_instance() {
-        // 已有 GUI 实例：只唤醒/聚焦既有主窗口，不再创建第二个桌面窗口。
-        let _ = crate::core::native_bridge::single_instance::focus_existing_desktop_window();
-        return;
+    {
+        let acquired = if locked_respawn {
+            crate::core::native_bridge::single_instance::acquire_desktop_single_instance_with_retry(
+                Duration::from_secs(6),
+            )
+        } else {
+            crate::core::native_bridge::single_instance::acquire_desktop_single_instance()
+        };
+        if !acquired {
+            // 已有 GUI 实例：只唤醒/聚焦既有主窗口，不再创建第二个桌面窗口。
+            let _ = crate::core::native_bridge::single_instance::focus_existing_desktop_window();
+            return;
+        }
     }
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             // 存量库位于 Roaming 时无缝兼容；全新安装默认落入 LocalAppData 避免漫游同步外泄。
             let roaming_dir = app.path().app_data_dir()?;
             let local_dir = app.path().app_local_data_dir()?;
@@ -1478,7 +1536,7 @@ pub fn run() {
 
             let handle = app.handle().clone();
             let initial_wv_dir = init_webview_sessions_root(&local_dir);
-            create_main_webview_window(&handle, &initial_wv_dir, true)?;
+            create_main_webview_window(&handle, &initial_wv_dir, !start_hidden)?;
             spawn_idle_watcher(handle.clone());
             #[cfg(windows)]
             spawn_windows_session_watcher(handle.clone());

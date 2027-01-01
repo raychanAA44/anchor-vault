@@ -17,7 +17,7 @@ pub fn vault_quick_access_state(state: State<'_, VaultRuntime>) -> QuickAccessSt
 }
 
 #[tauri::command]
-pub fn vault_quick_access_show(app: AppHandle) -> Result<QuickAccessStateDto, IpcError> {
+pub async fn vault_quick_access_show(app: AppHandle) -> Result<QuickAccessStateDto, IpcError> {
     quick_access::capture_foreground_hwnd();
     let win = quick_access::ensure_quick_access_window(&app)?;
     let _ = win.center();
@@ -102,7 +102,7 @@ pub fn vault_quick_access_set_hotkey(
 }
 
 #[tauri::command]
-pub fn vault_quick_access_auto_type(
+pub async fn vault_quick_access_auto_type(
     app: AppHandle,
     state: State<'_, VaultRuntime>,
     entity_id: String,
@@ -124,12 +124,21 @@ pub fn vault_quick_access_auto_type(
         }
         quick_access::set_ephemeral_visible(false);
     }
-    let res = quick_access::auto_type_quick_access_item(
-        runtime,
-        &entity_id,
-        mode,
-        submit_enter.unwrap_or(false),
-    )?;
+    // 同步 SendInput/焦点恢复迁至 spawn_blocking，避免堵死 Tauri IPC 通道；
+    // 闭包经 AppHandle 取 State 以满足 'static + Send。
+    let app_blocking = app.clone();
+    let submit = submit_enter.unwrap_or(false);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let runtime = app_blocking.state::<VaultRuntime>();
+        quick_access::auto_type_quick_access_item(runtime.inner(), &entity_id, mode, submit)
+    })
+    .await
+    .map_err(|err| {
+        IpcError::new(
+            crate::ipc::IpcErrorCode::Internal,
+            format!("自动键入任务失败: {err}"),
+        )
+    })??;
     let event = if res.ok {
         "auto_typed"
     } else {

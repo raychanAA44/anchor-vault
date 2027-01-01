@@ -434,7 +434,8 @@ pub(crate) mod pipe_security {
 #[cfg(windows)]
 pub(crate) mod single_instance {
     use std::io;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
@@ -451,7 +452,18 @@ pub(crate) mod single_instance {
         r"Local\AnchorVault.Desktop.SingleInstance.v1";
     pub(crate) const DESKTOP_WINDOW_TITLE: &str = "Anchor Vault";
 
-    static DESKTOP_INSTANCE: OnceLock<InstanceMutex> = OnceLock::new();
+    // Mutex<Option<..>> 允许锁屏洁净重启时先释放再由子进程接管；锁 poison 时恢复内层值。
+    static DESKTOP_INSTANCE: OnceLock<Mutex<Option<InstanceMutex>>> = OnceLock::new();
+
+    fn desktop_instance_slot() -> &'static Mutex<Option<InstanceMutex>> {
+        DESKTOP_INSTANCE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn lock_desktop_instance() -> std::sync::MutexGuard<'static, Option<InstanceMutex>> {
+        desktop_instance_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn encode_wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -502,20 +514,43 @@ pub(crate) mod single_instance {
     }
 
     pub(crate) fn desktop_instance_running() -> bool {
-        DESKTOP_INSTANCE.get().is_some() || is_running_named(DESKTOP_SINGLE_INSTANCE_MUTEX)
+        lock_desktop_instance().is_some() || is_running_named(DESKTOP_SINGLE_INSTANCE_MUTEX)
     }
 
     /// GUI 启动入口调用：首个实例拿到互斥量后在整个进程生命周期持有。
     pub(crate) fn acquire_desktop_single_instance() -> bool {
-        if DESKTOP_INSTANCE.get().is_some() {
+        let mut held = lock_desktop_instance();
+        if held.is_some() {
             return true;
         }
         match try_acquire_named(DESKTOP_SINGLE_INSTANCE_MUTEX) {
             Ok(Some(mutex)) => {
-                let _ = DESKTOP_INSTANCE.set(mutex);
+                *held = Some(mutex);
+                drop(held);
                 true
             }
             _ => false,
+        }
+    }
+
+    /// 释放本进程持有的桌面单实例互斥量（CloseHandle），供洁净重启子进程无缝接管。
+    pub(crate) fn release_desktop_single_instance() {
+        let taken = lock_desktop_instance().take();
+        drop(taken);
+    }
+
+    /// 以 50ms 步进重试获取单实例，直至成功或超时（父进程退出释放互斥量后由子进程接管）。
+    pub(crate) fn acquire_desktop_single_instance_with_retry(max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if acquire_desktop_single_instance() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50).min(deadline - now));
         }
     }
 
@@ -2170,6 +2205,25 @@ mod tests {
             .expect("recreate")
             .expect("reclaim after drop");
         drop(again);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_desktop_single_instance_release_and_reacquire() {
+        // 已有真实 GUI 实例在跑时 acquired==false，直接跳过，避免测试进程与真实实例互抢。
+        if !single_instance::acquire_desktop_single_instance() {
+            return;
+        }
+        assert!(single_instance::desktop_instance_running());
+        single_instance::release_desktop_single_instance();
+        assert!(!single_instance::is_running_named(
+            single_instance::DESKTOP_SINGLE_INSTANCE_MUTEX
+        ));
+        assert!(single_instance::acquire_desktop_single_instance_with_retry(
+            std::time::Duration::from_millis(500)
+        ));
+        single_instance::release_desktop_single_instance();
+        assert!(!single_instance::desktop_instance_running());
     }
 
     #[test]
