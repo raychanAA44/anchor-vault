@@ -44,6 +44,7 @@
 
   $effect(() => {
     if (isFullMask && showPwdPlain) showPwdPlain = false;
+    if (isFullMask && showTotpSeedPlain) showTotpSeedPlain = false;
   });
 
   $effect(() => {
@@ -623,20 +624,6 @@
                     <input class="qa-input f-mono" type={showPwdPlain ? "text" : "password"} bind:value={passwordValue} data-qa-pwd-input />
                   {/if}
                 </div>
-                <div class="qa-field">
-                  <span>{zh ? "动态验证码种子（TOTP · 可选）" : "TOTP seed (optional)"}</span>
-                  <input
-                    class="qa-input f-mono"
-                    type={showTotpSeedPlain ? "text" : "password"}
-                    bind:value={totpSeedInput}
-                    disabled={isFullMask}
-                    placeholder="Base32 密钥（可选，例 JBSWY3DPEHPK3PXP）"
-                    data-qa-totp-seed-input
-                  />
-                  <button type="button" class="qa-mini-chip" disabled={isFullMask} onclick={() => { if (!isFullMask) showTotpSeedPlain = !showTotpSeedPlain; }}>
-                    <VaultIcon name={showTotpSeedPlain ? "eye_off" : "eye"} size={11} />
-                  </button>
-                </div>
                 {#if pwdValidation}
                   <div class="qa-policy-row f-mono" class:is-ok={pwdValidation.valid}>
                     <span class="qa-policy-dot"></span>
@@ -649,6 +636,31 @@
                 {/if}
               </div>
             {/if}
+
+            <div class="qa-field">
+              <div class="qa-field-hd">
+                <span>{zh ? "动态验证码种子（TOTP · 可选）" : "TOTP Seed (Optional)"}</span>
+                <div class="qa-quick-chips">
+                  <button
+                    type="button"
+                    class="qa-mini-chip"
+                    disabled={isFullMask || appState.mask}
+                    aria-label={zh ? "显隐 TOTP 种子" : "Toggle TOTP seed visibility"}
+                    onclick={() => { if (!isFullMask && !appState.mask) showTotpSeedPlain = !showTotpSeedPlain; }}
+                  >
+                    <VaultIcon name={showTotpSeedPlain && !isFullMask && !appState.mask ? "eye_off" : "eye"} size={11} />
+                  </button>
+                </div>
+              </div>
+              <input
+                class="qa-input f-mono"
+                type={showTotpSeedPlain && !isFullMask && !appState.mask ? "text" : "password"}
+                bind:value={totpSeedInput}
+                disabled={isFullMask || appState.mask}
+                placeholder={zh ? "Base32 密钥（可选，例 JBSWY3DPEHPK3PXP）" : "Base32 secret (optional, e.g. JBSWY3DPEHPK3PXP)"}
+                data-qa-totp-seed-input
+              />
+            </div>
           {/if}
 
           <!-- 可选扩展默认折叠（防平铺） -->
