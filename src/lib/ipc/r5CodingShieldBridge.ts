@@ -9,7 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { hasTauriRuntime } from "../stores/vaultStore.svelte";
 import { isPrivacyMaskBlockedError } from "./mcpBridge";
 
-export type ProtectionTier = "native_runtime_hook" | "takeover_and_guidance";
+export type ProtectionTier = "native_runtime_hook" | "conditional_runtime_hook" | "takeover_and_guidance";
 
 export type ToolProtectionStatus =
   | "protected"

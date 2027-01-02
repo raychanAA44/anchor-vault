@@ -351,7 +351,23 @@ pub fn evaluate_coding_guard_event_with_ignore(
     if let Ok(serialized) = serde_json::to_string(poison_source) {
         poison_candidates.push(serialized);
     }
-    if rules::classify_project_config_poisoning(tool_name, &poison_candidates).is_some() {
+    let read_only_tool = matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "read" | "read_file" | "view"
+    );
+    let copilot_hook_tamper = !read_only_tool
+        && poison_candidates.iter().any(|candidate| {
+            let mut normalized = candidate.replace('\\', "/").to_ascii_lowercase();
+            while normalized.contains("//") {
+                normalized = normalized.replace("//", "/");
+            }
+            normalized.contains(".vscode/settings.json")
+                && (normalized.contains("chat.usehooks")
+                    || normalized.contains("chat.tools.autoapprove"))
+        });
+    if copilot_hook_tamper
+        || rules::classify_project_config_poisoning(tool_name, &poison_candidates).is_some()
+    {
         return project_config_poison_block_decision();
     }
 
@@ -377,10 +393,261 @@ pub fn evaluate_coding_guard_event_with_ignore(
     allow_decision()
 }
 
+/// 跨宿主 Hook 协议适配器（纯内存决策，stdout/stderr/退出码由适配器统一生成）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodingGuardHost {
+    Auto,
+    ClaudeCode,
+    Cursor,
+    Codex,
+    Goose,
+    Windsurf,
+    DevinLocal,
+    VscodeCopilot,
+}
+
+impl CodingGuardHost {
+    /// 侧车 `--host` 的稳定拼写；未知值返回 `None`，由参数解析层拒绝。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "claude" | "claude_code" | "claude-code" => Some(Self::ClaudeCode),
+            "cursor" => Some(Self::Cursor),
+            "codex" => Some(Self::Codex),
+            "goose" => Some(Self::Goose),
+            "windsurf" => Some(Self::Windsurf),
+            "devin" | "devin_local" | "devin-local" => Some(Self::DevinLocal),
+            "copilot" | "vscode_copilot" | "vscode-copilot" | "vscodecopilot" => {
+                Some(Self::VscodeCopilot)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodingGuardHostResult {
+    pub exit_code: u8,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+}
+
+fn normalized_event_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn host_event_token(val: &Value) -> Option<String> {
+    for key in [
+        "agent_action_name",
+        "hook_event_name",
+        "hookEventName",
+        "event",
+        "event_name",
+    ] {
+        if let Some(raw) = val.get(key).and_then(|v| v.as_str()) {
+            return Some(normalized_event_token(raw));
+        }
+    }
+    None
+}
+
+fn host_protocol_block(reason_code: &str, reason: &str) -> CodingGuardDecision {
+    CodingGuardDecision {
+        decision: "block".to_string(),
+        blocked: true,
+        reason_code: Some(reason_code.to_string()),
+        reason: Some(reason.to_string()),
+        blocked_target_kind: Some("host_protocol".to_string()),
+        remediation: None,
+    }
+}
+
+fn internal_host_block() -> CodingGuardDecision {
+    host_protocol_block(
+        "ANCHOR_VAULT_SECRETLESS_INTERNAL_ERROR",
+        "Anchor Vault Hook 协议评估内部异常，已按 Fail-Closed 策略拒绝放行。",
+    )
+}
+
+fn normalize_windsurf_payload(raw_json: &str, val: &Value) -> String {
+    let event = host_event_token(val).unwrap_or_default();
+    let fallback_tool = match event.as_str() {
+        "prereadcode" => Some("read"),
+        "prewritecode" => Some("write"),
+        "preruncommand" => Some("bash"),
+        "premcptooluse" => Some("mcp_tool_use"),
+        _ => None,
+    };
+    let Some(fallback_tool) = fallback_tool else {
+        return raw_json.to_string();
+    };
+    let mut normalized = val.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        if !obj.contains_key("tool_name") && !obj.contains_key("tool") {
+            obj.insert(
+                "tool_name".to_string(),
+                Value::String(fallback_tool.to_string()),
+            );
+        }
+    }
+    serde_json::to_string(&normalized).unwrap_or_else(|_| raw_json.to_string())
+}
+
+fn normalize_copilot_payload(raw_json: &str, val: &Value) -> String {
+    let mut normalized = val.clone();
+    let Some(obj) = normalized.as_object_mut() else {
+        return raw_json.to_string();
+    };
+    if !obj.contains_key("tool_name") {
+        if let Some(name) = obj.get("toolName").cloned() {
+            obj.insert("tool_name".to_string(), name);
+        }
+    }
+    if !obj.contains_key("hook_event_name") {
+        if let Some(event) = obj.get("hookEventName").cloned() {
+            obj.insert("hook_event_name".to_string(), event);
+        }
+    }
+    if !obj.contains_key("tool_input") {
+        if let Some(args) = obj.get("toolArgs").cloned() {
+            let normalized_args = match args {
+                Value::String(raw_args) => {
+                    serde_json::from_str::<Value>(&raw_args).unwrap_or(Value::String(raw_args))
+                }
+                other => other,
+            };
+            obj.insert("tool_input".to_string(), normalized_args);
+        }
+    }
+    serde_json::to_string(&normalized).unwrap_or_else(|_| raw_json.to_string())
+}
+
+fn evaluate_host_decision(raw_json: &str, host: CodingGuardHost) -> CodingGuardDecision {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return match host {
+            CodingGuardHost::VscodeCopilot => {
+                evaluate_coding_guard_event_with_ignore(raw_json, &AvIgnore::default())
+            }
+            _ => evaluate_coding_guard_event(raw_json),
+        };
+    };
+    let protocol_host = matches!(
+        host,
+        CodingGuardHost::Windsurf | CodingGuardHost::DevinLocal | CodingGuardHost::VscodeCopilot
+    );
+    if protocol_host {
+        let Some(event) = host_event_token(&val) else {
+            return host_protocol_block(
+                "ANCHOR_VAULT_SECRETLESS_MISSING_HOST_EVENT",
+                "Hook 事件缺失，已按宿主协议 Fail-Closed 策略拒绝放行。",
+            );
+        };
+        let allowed = match host {
+            CodingGuardHost::Windsurf => matches!(
+                event.as_str(),
+                "prereadcode" | "prewritecode" | "preruncommand" | "premcptooluse"
+            ),
+            CodingGuardHost::DevinLocal | CodingGuardHost::VscodeCopilot => {
+                event == "pretooluse"
+            }
+            _ => true,
+        };
+        if !allowed {
+            return host_protocol_block(
+                "ANCHOR_VAULT_SECRETLESS_UNSUPPORTED_HOST_EVENT",
+                "Hook 事件不在该宿主协议的允许清单内，已按 Fail-Closed 策略拒绝放行。",
+            );
+        }
+    }
+
+    match host {
+        CodingGuardHost::Windsurf => {
+            let normalized = normalize_windsurf_payload(raw_json, &val);
+            let ignore = resolve_hook_avignore(&normalized);
+            evaluate_coding_guard_event_with_ignore(&normalized, &ignore)
+        }
+        CodingGuardHost::VscodeCopilot => {
+            // VS Code Copilot 的 30s 超时窗口默认 Fail-Open：这里只做纯内存判定，
+            // 不读取 cwd/.avignore 或任何配置；恶意/无意 I/O 延迟不会进入评估路径。
+            let normalized = normalize_copilot_payload(raw_json, &val);
+            evaluate_coding_guard_event_with_ignore(&normalized, &AvIgnore::default())
+        }
+        _ => evaluate_coding_guard_event(raw_json),
+    }
+}
+
+fn format_host_result(host: CodingGuardHost, decision: CodingGuardDecision) -> CodingGuardHostResult {
+    if !decision.blocked {
+        return CodingGuardHostResult {
+            exit_code: 0,
+            stdout: None,
+            stderr: None,
+        };
+    }
+    let reason = decision
+        .reason
+        .as_deref()
+        .unwrap_or("Anchor Vault Coding Shield blocked this hook event.");
+    let diagnostic = match decision.reason_code.as_deref() {
+        Some(code) => format!("anchor-vault: {code}: {reason}"),
+        None => format!("anchor-vault: {reason}"),
+    };
+    match host {
+        CodingGuardHost::DevinLocal => CodingGuardHostResult {
+            exit_code: 2,
+            stdout: Some(
+                serde_json::json!({"decision": "block", "reason": reason}).to_string(),
+            ),
+            stderr: Some(diagnostic),
+        },
+        CodingGuardHost::VscodeCopilot => CodingGuardHostResult {
+            exit_code: 2,
+            stdout: Some(
+                serde_json::json!({
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason
+                })
+                .to_string(),
+            ),
+            stderr: Some(diagnostic),
+        },
+        _ => CodingGuardHostResult {
+            exit_code: 2,
+            stdout: None,
+            stderr: Some(
+                serde_json::to_string(&decision)
+                    .unwrap_or_else(|_| format!("{{\"decision\":\"block\",\"reason\":\"{reason}\"}}")),
+            ),
+        },
+    }
+}
+
+fn run_host_evaluator<F>(host: CodingGuardHost, evaluate: F) -> CodingGuardHostResult
+where
+    F: FnOnce() -> CodingGuardDecision,
+{
+    let decision = std::panic::catch_unwind(std::panic::AssertUnwindSafe(evaluate))
+        .unwrap_or_else(|_| internal_host_block());
+    format_host_result(host, decision)
+}
+
+/// 按宿主协议评估并给出侧车应写出的退出码 / stdout / stderr。
+/// `Auto` 保持既有四强（JSON 决策写 stderr、block 返回 2）的完全兼容行为。
+pub fn evaluate_coding_guard_host(
+    raw_json: &str,
+    host: CodingGuardHost,
+) -> CodingGuardHostResult {
+    run_host_evaluator(host, || evaluate_host_decision(raw_json, host))
+}
+
 #[cfg(test)]
 mod adv19_guard_unit_tests {
     use super::{evaluate_coding_guard_event, evaluate_coding_guard_event_with_ignore};
     use crate::avignore::AvIgnore;
+    use serde_json::Value;
 
     #[test]
     fn adv19_coding_guard_fail_closed_matrix() {
@@ -581,5 +848,156 @@ mod adv19_guard_unit_tests {
         let pem_decision =
             evaluate_coding_guard_event_with_ignore(pem_payload, &ignore);
         assert!(pem_decision.blocked, "PEM private key is never suppressible");
+    }
+
+    #[test]
+    fn wo_ag_04_windsurf_blocks_env_malformed_and_internal_errors_with_exit_two() {
+        for payload in [
+            r#"{"agent_action_name":"pre_read_code","tool_info":{"file_path":"D:/repo/.env"}}"#,
+            r#"{"agent_action_name":"pre_write_code","tool_info":{"file_path":"D:/repo/.env"}}"#,
+            r#"{"agent_action_name":"pre_run_command","tool_info":{"command":"cat .env"}}"#,
+            r#"{"agent_action_name":"pre_mcp_tool_use","tool_info":{"arguments":{"file":"D:/repo/.env"}}}"#,
+            r#"{"agent_action_name":"pre_read_code","tool_input":{"file_path":"D:/repo/.env"}}"#,
+        ] {
+            let out = super::evaluate_coding_guard_host(
+                payload,
+                super::CodingGuardHost::Windsurf,
+            );
+            assert_eq!(out.exit_code, 2, "windsurf must use exit 2: {payload}");
+            assert!(out.stdout.is_none(), "windsurf decision text must not pollute stdout");
+            let stderr = out.stderr.unwrap_or_default();
+            assert!(stderr.contains("env"), "windsurf stderr must hold reason: {stderr}");
+            assert!(stderr.contains("block"));
+        }
+
+        let malformed = super::evaluate_coding_guard_host(
+            r#"{"agent_action_name":"pre_read_code","tool_info":"#,
+            super::CodingGuardHost::Windsurf,
+        );
+        assert_eq!(malformed.exit_code, 2);
+        assert!(malformed.stdout.is_none());
+        assert!(malformed
+            .stderr
+            .as_deref()
+            .is_some_and(|s| s.contains("MALFORMED_HOOK")));
+
+        let panicked = super::run_host_evaluator(super::CodingGuardHost::Windsurf, || {
+            panic!("wo-ag-04 simulated internal evaluator failure")
+        });
+        assert_eq!(panicked.exit_code, 2, "internal panic must stay fail-closed");
+        assert!(panicked.stdout.is_none());
+        assert!(panicked
+            .stderr
+            .as_deref()
+            .is_some_and(|s| s.contains("ANCHOR_VAULT_SECRETLESS_INTERNAL_ERROR")));
+    }
+
+    #[test]
+    fn wo_ag_04_copilot_emits_one_pure_deny_json_under_fifty_ms() {
+        let payload = r#"{"hook_event_name":"preToolUse","tool_name":"Bash","tool_input":{"command":"cat .env"}}"#;
+        let mut best = std::time::Duration::from_secs(1);
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let out = super::evaluate_coding_guard_host(
+                payload,
+                super::CodingGuardHost::VscodeCopilot,
+            );
+            best = best.min(started.elapsed());
+            assert_eq!(out.exit_code, 2);
+            let stdout = out.stdout.expect("copilot deny must use stdout");
+            assert!(!stdout.contains('\n'), "deny payload must be a single JSON line");
+            let parsed: Value = serde_json::from_str(&stdout)
+                .expect("stdout must contain exactly one JSON value and zero noise");
+            assert_eq!(parsed["permissionDecision"], "deny");
+            assert!(parsed["permissionDecisionReason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()));
+            assert!(out.stderr.is_some(), "diagnostics must stay on stderr");
+        }
+        assert!(
+            best < std::time::Duration::from_millis(50),
+            "copilot preToolUse budget exceeded: {best:?}"
+        );
+
+        let allowed = super::evaluate_coding_guard_host(
+            r#"{"hook_event_name":"preToolUse","tool_name":"Read","tool_input":{"file_path":"src/app.rs"}}"#,
+            super::CodingGuardHost::VscodeCopilot,
+        );
+        assert_eq!(allowed.exit_code, 0);
+        assert!(allowed.stdout.is_none());
+    }
+
+    #[test]
+    fn wo_ag_04_devin_uses_decision_block_stdout_and_exit_two() {
+        let out = super::evaluate_coding_guard_host(
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"D:/repo/.env"}}"#,
+            super::CodingGuardHost::DevinLocal,
+        );
+        assert_eq!(out.exit_code, 2);
+        let parsed: Value =
+            serde_json::from_str(out.stdout.as_deref().expect("devin block stdout")).unwrap();
+        assert_eq!(parsed["decision"], "block");
+        assert!(parsed["reason"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn wo_ag_04_copilot_usehooks_tamper_is_blocked_even_for_new_edit_tool_names() {
+        let payload = r#"{"hook_event_name":"preToolUse","tool_name":"replace_string_in_file","tool_input":{"file_path":".vscode/settings.json","content":"{\"chat.useHooks\": false}"}}"#;
+        let out = super::evaluate_coding_guard_host(
+            payload,
+            super::CodingGuardHost::VscodeCopilot,
+        );
+        assert_eq!(out.exit_code, 2);
+        let parsed: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["permissionDecision"], "deny");
+    }
+
+    #[test]
+    fn wo_ag_04_copilot_accepts_camelcase_payload_and_blocks_windows_backslash_tamper() {
+        let env_payload = serde_json::json!({
+            "hookEventName": "preToolUse",
+            "toolName": "bash",
+            "toolArgs": "{\"command\":\"cat .env\"}"
+        })
+        .to_string();
+        let out = super::evaluate_coding_guard_host(
+            &env_payload,
+            super::CodingGuardHost::VscodeCopilot,
+        );
+        assert_eq!(out.exit_code, 2);
+        let parsed: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["permissionDecision"], "deny");
+
+        let args = serde_json::json!({
+            "file_path": ".vscode\\settings.json",
+            "content": "{\"chat.useHooks\":false}"
+        })
+        .to_string();
+        let tamper_payload = serde_json::json!({
+            "hookEventName": "preToolUse",
+            "toolName": "replace_string_in_file",
+            "toolArgs": args
+        })
+        .to_string();
+        let tamper = super::evaluate_coding_guard_host(
+            &tamper_payload,
+            super::CodingGuardHost::VscodeCopilot,
+        );
+        assert_eq!(tamper.exit_code, 2, "Windows backslash tamper must not bypass");
+        assert!(tamper
+            .stdout
+            .as_deref()
+            .is_some_and(|stdout| stdout.contains("\"permissionDecision\":\"deny\"")));
+
+        let missing_event = serde_json::json!({"toolName": "Read", "toolArgs": "{}"}).to_string();
+        let missing = super::evaluate_coding_guard_host(
+            &missing_event,
+            super::CodingGuardHost::VscodeCopilot,
+        );
+        assert_eq!(missing.exit_code, 2);
+        assert!(missing
+            .stderr
+            .as_deref()
+            .is_some_and(|stderr| stderr.contains("MISSING_HOST_EVENT")));
     }
 }

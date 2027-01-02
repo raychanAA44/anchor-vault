@@ -677,18 +677,26 @@ fn honest_capability_grading_blocks_polluting_unsupported_tools() {
     assert!(!opencode.supports_native_hook);
     assert!(!opencode.runtime_hook_active);
     assert!(opencode.config_zero_plaintext);
-    assert_eq!(opencode.protection_tier, ProtectionTier::TakeoverAndGuidance);
+    assert_eq!(opencode.protection_tier, ProtectionTier::ConditionalRuntimeHook);
     assert!(!opencode.capabilities.contains(&"native_pre_tool_hook".to_string()));
+    assert!(opencode
+        .capabilities
+        .contains(&"conditional_runtime_hook_template".to_string()));
+    assert!(opencode.capability_summary.contains("SHA-256"));
+    assert!(opencode.capability_summary.contains("子代理"));
 
     let vscode = detected.iter().find(|t| t.tool_id == CodingToolId::VscodeCopilot.as_str()).unwrap();
     assert!(vscode.installed);
-    assert!(!vscode.supports_native_hook);
+    assert!(vscode.supports_native_hook);
     assert!(!vscode.runtime_hook_active);
     assert!(vscode.config_zero_plaintext);
-    assert_eq!(vscode.protection_tier, ProtectionTier::TakeoverAndGuidance);
+    assert_eq!(vscode.protection_tier, ProtectionTier::NativeRuntimeHook);
+    assert!(!vscode
+        .capabilities
+        .contains(&"native_post_tool_hook".to_string()));
 
-    // 2. 尝试给不支持原生钩子的 OpenCode / VS Code Copilot 安装护盾 -> 必须拒绝且零污染原配置
-    for tool in [CodingToolId::OpenCode, CodingToolId::VscodeCopilot] {
+    // 2. 给仍不支持原生钩子的 OpenCode / Cline 安装护盾 -> 必须拒绝且零污染原配置
+    for tool in [CodingToolId::OpenCode, CodingToolId::Cline] {
         let err = h
             .runtime
             .with_session(|s| {
@@ -1202,22 +1210,34 @@ fn v26_03_ten_tools_enumeration_paths_and_tiers() {
         .filter(|t| t.supports_native_hook())
         .map(|t| t.as_str())
         .collect();
-    assert_eq!(native, vec!["claude_code", "cursor", "codex", "goose"]);
+    assert_eq!(
+        native,
+        vec![
+            "claude_code",
+            "cursor",
+            "windsurf",
+            "codex",
+            "vscode_copilot",
+            "goose"
+        ]
+    );
+    let conditional: Vec<&str> = all
+        .iter()
+        .filter(|t| t.protection_tier() == ProtectionTier::ConditionalRuntimeHook)
+        .map(|t| t.as_str())
+        .collect();
+    assert_eq!(
+        conditional,
+        vec!["opencode", "hermes"]
+    );
     let takeover: Vec<&str> = all
         .iter()
-        .filter(|t| !t.supports_native_hook())
+        .filter(|t| t.protection_tier() == ProtectionTier::TakeoverAndGuidance)
         .map(|t| t.as_str())
         .collect();
     assert_eq!(
         takeover,
-        vec![
-            "windsurf",
-            "opencode",
-            "cline",
-            "vscode_copilot",
-            "open_claw",
-            "hermes"
-        ]
+        vec!["cline", "open_claw"]
     );
     assert_eq!(
         serde_json::to_string(&CodingToolId::OpenClaw).unwrap(),
@@ -1226,6 +1246,14 @@ fn v26_03_ten_tools_enumeration_paths_and_tiers() {
     assert_eq!(
         h.host.tool_hook_config_path(CodingToolId::Codex),
         h.host.home_dir.join(".codex").join("hooks.json")
+    );
+    assert_eq!(
+        h.host.tool_hook_config_path(CodingToolId::VscodeCopilot),
+        h.host
+            .home_dir
+            .join(".copilot")
+            .join("hooks")
+            .join("anchor-vault.json")
     );
     assert_eq!(
         h.host.tool_hook_config_path(CodingToolId::Goose),
@@ -1372,9 +1400,9 @@ fn v26_03_cursor_post_tool_use_and_codex_native_hook_roundtrip() {
     let post = cursor_hooks["hooks"]["postToolUse"].as_array().unwrap();
     assert_eq!(pre.len(), 1);
     assert_eq!(post.len(), 1);
-    assert_eq!(pre[0]["onFailure"], "block");
+    assert_eq!(pre[0]["failClosed"], true);
     assert_eq!(post[0]["anchor_vault_shield"], true);
-    assert_eq!(post[0]["onFailure"], "block");
+    assert_eq!(post[0]["failClosed"], true);
     assert!(post[0]["command"]
         .as_str()
         .unwrap()
@@ -1500,8 +1528,8 @@ fn v26_03_goose_native_hook_openclaw_hermes_takeover_and_dlp() {
     assert_eq!(pre.len(), 1);
     assert_eq!(post.len(), 1);
     assert_eq!(pre[0]["anchor_vault_shield"], true);
-    assert_eq!(pre[0]["onFailure"], "block");
-    assert_eq!(post[0]["onFailure"], "block");
+    assert_eq!(pre[0]["on_failure"], "block");
+    assert_eq!(post[0]["on_failure"], "block");
     assert!(pre[0]["command"].as_str().unwrap().ends_with("--coding-guard"));
     h.runtime
         .with_session(|s| {
@@ -1656,5 +1684,286 @@ fn v26_03_goose_native_hook_openclaw_hermes_takeover_and_dlp() {
             !report_json.contains(secret),
             "DLP report must be zero-plaintext"
         );
+    }
+}
+
+#[test]
+fn wo_ag_04_windsurf_native_install_flags_devin_dual_conflict_without_touching_it() {
+    let h = TestHarness::new("ag04-windsurf");
+    fs::create_dir_all(h.host.tool_config_dir(CodingToolId::Windsurf)).unwrap();
+    let devin_path = h
+        .host
+        .home_dir
+        .join(".config")
+        .join("devin")
+        .join("config.json");
+    fs::create_dir_all(devin_path.parent().unwrap()).unwrap();
+    let devin_orig = "{\n  \"hooks\": {\n    \"PreToolUse\": [{ \"command\": \"echo devin-user-hook\" }]\n  }\n}\n";
+    fs::write(&devin_path, devin_orig).unwrap();
+
+    let installed = h
+        .runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::Windsurf,
+                &h.guard_bin,
+                &h.host,
+                20_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(installed.status, ToolProtectionStatus::Protected);
+    assert!(installed.message.contains("双配重复触发冲突预警"));
+    assert_eq!(fs::read_to_string(&devin_path).unwrap(), devin_orig);
+
+    let hook_path = h.host.tool_hook_config_path(CodingToolId::Windsurf);
+    assert_eq!(installed.hook_config_path, hook_path.to_string_lossy());
+    let hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&hook_path).unwrap()).unwrap();
+    for event in [
+        "pre_read_code",
+        "pre_write_code",
+        "pre_run_command",
+        "pre_mcp_tool_use",
+    ] {
+        let entries = hooks["hooks"][event].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["anchor_vault_shield"], true);
+        assert!(entries[0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("--coding-guard --host windsurf"));
+    }
+
+    let detected = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
+    let windsurf = detected
+        .iter()
+        .find(|t| t.tool_id == CodingToolId::Windsurf.as_str())
+        .unwrap();
+    assert!(windsurf.runtime_hook_active);
+    assert_eq!(windsurf.protection_tier, ProtectionTier::NativeRuntimeHook);
+    assert_eq!(windsurf.status, ToolProtectionStatus::Protected);
+    assert!(windsurf
+        .capabilities
+        .iter()
+        .any(|c| c == "health_warning:dual_hook_conflict:windsurf_devin"));
+    assert!(windsurf.summary_message.contains("双配重复触发冲突预警"));
+    assert_eq!(fs::read_to_string(&devin_path).unwrap(), devin_orig);
+
+    // Windows 原生 Devin 全局路径（%APPDATA%\devin\config.json）同样只读探测。
+    fs::remove_file(&devin_path).unwrap();
+    let appdata_devin = h.host.appdata_dir.join("devin").join("config.json");
+    fs::create_dir_all(appdata_devin.parent().unwrap()).unwrap();
+    fs::write(&appdata_devin, devin_orig).unwrap();
+    let detected_appdata = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
+    assert!(detected_appdata
+        .iter()
+        .find(|t| t.tool_id == CodingToolId::Windsurf.as_str())
+        .unwrap()
+        .capabilities
+        .iter()
+        .any(|c| c == "health_warning:dual_hook_conflict:windsurf_devin"));
+
+    // 四事件缺一即不再宣称强运行态生效。
+    let mut degraded_hooks = hooks.clone();
+    degraded_hooks["hooks"]["pre_write_code"] = serde_json::json!([]);
+    fs::write(
+        &hook_path,
+        serde_json::to_string_pretty(&degraded_hooks).unwrap(),
+    )
+    .unwrap();
+    let degraded = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
+    let degraded_windsurf = degraded
+        .iter()
+        .find(|t| t.tool_id == CodingToolId::Windsurf.as_str())
+        .unwrap();
+    assert_eq!(degraded_windsurf.status, ToolProtectionStatus::ConfigError);
+    assert!(!degraded_windsurf.runtime_hook_active);
+    assert!(degraded_windsurf
+        .capabilities
+        .iter()
+        .any(|c| c == "health_warning:shield_contract_incomplete"));
+
+    let uninstalled = h
+        .runtime
+        .with_session(|s| {
+            uninstall_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::Windsurf,
+                &h.host,
+                20_100,
+            )
+        })
+        .unwrap();
+    assert!(uninstalled.restored_exact_bytes);
+    assert!(!hook_path.exists());
+    assert_eq!(fs::read_to_string(&appdata_devin).unwrap(), devin_orig);
+}
+
+#[test]
+fn wo_ag_04_copilot_native_install_writes_windows_command_and_roundtrips() {
+    let h = TestHarness::new("ag04-copilot");
+    let vscode_dir = h.host.tool_config_dir(CodingToolId::VscodeCopilot);
+    fs::create_dir_all(&vscode_dir).unwrap();
+    let settings_path = vscode_dir.join("settings.json");
+    let settings_orig = "{\n  \"editor.fontSize\": 14\n}\n";
+    fs::write(&settings_path, settings_orig).unwrap();
+
+    let installed = h
+        .runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::VscodeCopilot,
+                &h.guard_bin,
+                &h.host,
+                21_000,
+            )
+        })
+        .unwrap();
+    let hook_path = h
+        .host
+        .home_dir
+        .join(".copilot")
+        .join("hooks")
+        .join("anchor-vault.json");
+    assert_eq!(installed.hook_config_path, hook_path.to_string_lossy());
+    assert_eq!(installed.status, ToolProtectionStatus::Protected);
+    let hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&hook_path).unwrap()).unwrap();
+    assert_eq!(hooks["version"], 1);
+    let entries = hooks["hooks"]["preToolUse"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["anchor_vault_shield"], true);
+    assert_eq!(entries[0]["type"], "command");
+    assert!(entries[0]["windows"]
+        .as_str()
+        .unwrap()
+        .ends_with("--coding-guard --host copilot"));
+    assert!(entries[0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with("--coding-guard --host copilot"));
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), settings_orig);
+
+    let detected = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
+    let copilot = detected
+        .iter()
+        .find(|t| t.tool_id == CodingToolId::VscodeCopilot.as_str())
+        .unwrap();
+    assert!(copilot.runtime_hook_active);
+    assert_eq!(copilot.protection_tier, ProtectionTier::NativeRuntimeHook);
+    assert_eq!(copilot.status, ToolProtectionStatus::Protected);
+    assert!(!copilot.capabilities.iter().any(|c| c.starts_with("health_warning:")));
+
+    let uninstalled = h
+        .runtime
+        .with_session(|s| {
+            uninstall_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::VscodeCopilot,
+                &h.host,
+                21_100,
+            )
+        })
+        .unwrap();
+    assert!(uninstalled.restored_exact_bytes);
+    assert!(!hook_path.exists());
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), settings_orig);
+}
+
+#[test]
+fn wo_ag_04_four_strong_fail_closed_key_health_warnings() {
+    let h = TestHarness::new("ag04-health");
+    let cases = [
+        (CodingToolId::ClaudeCode, "onFailure"),
+        (CodingToolId::Cursor, "failClosed"),
+        (CodingToolId::Codex, "onFailure"),
+        (CodingToolId::Goose, "on_failure"),
+    ];
+    for (index, (tool, required_key)) in cases.into_iter().enumerate() {
+        fs::create_dir_all(h.host.tool_config_dir(tool)).unwrap();
+        let now_ms = 22_000 + index as i64 * 10;
+        let installed = h
+            .runtime
+            .with_session(|s| {
+                install_coding_shield(
+                    s.db.conn(),
+                    &s.cold,
+                    tool,
+                    &h.guard_bin,
+                    &h.host,
+                    now_ms,
+                )
+            })
+            .unwrap();
+        assert!(
+            !installed.message.contains("降级告警"),
+            "fresh install must pass its fail-closed key self-check: {}",
+            installed.message
+        );
+
+        let hook_path = h.host.tool_hook_config_path(tool);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&hook_path).unwrap()).unwrap();
+        let mut removed = 0usize;
+        if let Some(hooks) = value.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+            for entries in hooks.values_mut().filter_map(|v| v.as_array_mut()) {
+                for entry in entries {
+                    if entry["anchor_vault_shield"] == true {
+                        if tool == CodingToolId::Codex {
+                            if let Some(inner) =
+                                entry.get_mut("hooks").and_then(|v| v.as_array_mut())
+                            {
+                                for hook in inner {
+                                    if hook.get("onFailure").is_some() {
+                                        hook.as_object_mut().unwrap().remove("onFailure");
+                                        removed += 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            entry.as_object_mut().unwrap().remove(required_key);
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(removed > 0, "no marked entries for {tool:?}");
+        fs::write(&hook_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let detected = h
+            .runtime
+            .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+            .unwrap();
+        let status = detected
+            .iter()
+            .find(|t| t.tool_id == tool.as_str())
+            .unwrap_or_else(|| panic!("missing status for {tool:?}"));
+        assert_eq!(status.status, ToolProtectionStatus::ConfigError);
+        assert_eq!(status.runtime_hook_active, false);
+        assert!(status
+            .capabilities
+            .iter()
+            .any(|capability| capability == &format!("health_warning:fail_closed:{required_key}")));
+        assert!(status.summary_message.contains("Fail-Open"));
     }
 }
