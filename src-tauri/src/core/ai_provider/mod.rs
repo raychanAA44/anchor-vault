@@ -15,21 +15,85 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use native_tls::TlsConnector;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
 
 use crate::core::entities::SecretKind;
 use crate::core::mcp_server::{blind_exec, compute_credential_sha256_12};
 use crate::core::net_probe;
 use crate::core::storage::sqlcipher::repo::ai_provider::{self as repo_ai, NewAiTrace};
+pub use crate::ipc::AiProviderDto;
 use crate::ipc::{
-    AiProviderDto, AiProviderProtocol, AiProxyMode, IpcError, IpcErrorCode, TestAiProviderResponse,
+    AiProviderProtocol, AiProxyMode, IpcError, IpcErrorCode, TestAiProviderResponse,
 };
 use crate::local_engine::airlock;
 use crate::runtime::VaultSession;
 
 pub const MAX_AI_RESPONSE_BYTES: usize = 256 * 1024;
 const DAY_MS: i64 = 86_400_000;
+/// Ollama 工具轮 / 最终草稿轮的最小上下文窗口（防止默认 4k 窗口静默截断工具定义）。
+pub const OLLAMA_TOOL_MIN_NUM_CTX: u32 = 16384;
+/// Ollama 工具轮 / 最终草稿轮允许配置的最大上下文窗口。
+pub const OLLAMA_TOOL_MAX_NUM_CTX: u32 = 32768;
+
+/// 工具轮结束后回传给编排器的单次工具调用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// 工具轮解析结果（文本 + 至多一个工具调用 + token 用量）。
+#[derive(Debug, Clone, Default)]
+pub struct AiToolTurnResult {
+    pub text: String,
+    pub tool_calls: Vec<AiToolCall>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub thinking_fallback: bool,
+}
+
+/// 阶段 1（短持锁）预备完成的工具轮出网载体；`wire` / `tools` 私有。
+pub struct PreparedAiToolInvocation {
+    pub provider: AiProviderDto,
+    pub endpoint: ParsedAiEndpoint,
+    pub route_tier: &'static str,
+    pub session_id: Option<String>,
+    pub cred_sha256_prefix: Option<String>,
+    pub airlock_redacted_count: u32,
+    pub sanitized_prompt: String,
+    pub timeout: Duration,
+    wire: Zeroizing<String>,
+    tools: Vec<Value>,
+}
+
+/// 阶段 2（无锁出网）完成后的工具轮执行结果。
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct ExecutedAiToolInvocation {
+    pub provider: AiProviderDto,
+    pub route_tier: &'static str,
+    pub session_id: Option<String>,
+    pub cred_sha256_prefix: Option<String>,
+    pub airlock_redacted_count: u32,
+    pub sanitized_prompt: String,
+    pub latency_ms: u64,
+    pub outcome: Result<AiToolTurnResult, IpcError>,
+}
+
+/// 仅允许内部低危工具进入思考区 JSON 兜底提升（不含任何高危工具）。
+const TOOL_FALLBACK_WHITELIST: [&str; 6] = [
+    "vault.query",
+    "vault.scan",
+    "vault.compile",
+    "vault.probe",
+    "policy.query",
+    "vault.stage",
+];
+
+const TOOL_SERIAL_GUARD: &str = "\n\n[Tool protocol · serial-only] Call at most ONE tool per turn and emit exactly ONE tool call (never parallel). Only these tools are allowed: vault.query, vault.scan, vault.compile, vault.probe, policy.query, vault.stage. After a tool call, stop and wait for the tool result before any further call.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAiEndpoint {
@@ -41,6 +105,8 @@ pub struct ParsedAiEndpoint {
 }
 
 #[derive(Debug, Clone)]
+/// 旧单轮/连通性测试兼容 DTO；生产控制台多步编排改用 `AiToolTurnResult` 聚合。
+#[allow(dead_code)]
 pub struct AiChatResponse {
     pub text: String,
     pub model_id: String,
@@ -552,6 +618,1533 @@ pub fn parse_protocol_response(
     }
 }
 
+/// 解析 HTTP 响应中的 JSON 体（仅 2xx；支持 chunked）。
+fn decode_ai_json_response(raw_http: &[u8]) -> Result<Value, IpcError> {
+    let header_end = raw_http
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| IpcError::storage("AI Provider 响应缺少 HTTP 头部边界"))?;
+    let header_text = std::str::from_utf8(&raw_http[..header_end])
+        .map_err(|_| IpcError::storage("AI Provider 响应头非 UTF-8"))?;
+    let status_line = header_text.lines().next().unwrap_or_default();
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(IpcError::storage(format!(
+            "AI Provider 返回非 2xx 状态码: HTTP {status_code}"
+        )));
+    }
+    let is_chunked = header_text.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let raw_body = &raw_http[header_end + 4..];
+    let body_bytes = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    serde_json::from_slice(&body_bytes)
+        .map_err(|e| IpcError::storage(format!("解析 AI Provider JSON 响应失败: {e}")))
+}
+
+/// 统一组装 HTTP/1.1 POST 报文（含 Content-Length；密文请求体由 Zeroizing 持有）。
+fn assemble_ai_http_request(
+    host: &str,
+    port: u16,
+    path: &str,
+    extra_headers: &str,
+    body_json: &Value,
+) -> Result<Zeroizing<String>, IpcError> {
+    let body_str = serde_json::to_string(body_json)
+        .map_err(|e| IpcError::storage(format!("序列化 AI 请求体失败: {e}")))?;
+    let host_hdr = if port == 443 || port == 80 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    let req = Zeroizing::new(format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         User-Agent: AnchorVault-AiProvider/1.0\r\n\
+         Content-Type: application/json\r\n\
+         Accept: application/json\r\n\
+         {extra_headers}\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body_str}",
+        body_str.len()
+    ));
+    Ok(req)
+}
+
+/// 工具轮 Ollama `num_ctx` 解析：默认 16384，硬夹取到 [16384, 32768]。
+pub fn resolve_ollama_tool_num_ctx(configured: Option<u32>) -> u32 {
+    configured
+        .unwrap_or(OLLAMA_TOOL_MIN_NUM_CTX)
+        .clamp(OLLAMA_TOOL_MIN_NUM_CTX, OLLAMA_TOOL_MAX_NUM_CTX)
+}
+
+fn schema_declares_null(node: &Value) -> bool {
+    match node.get("type") {
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("null"),
+        Some(Value::Array(a)) => a
+            .iter()
+            .any(|v| v.as_str().map(|s| s.eq_ignore_ascii_case("null")).unwrap_or(false)),
+        _ => false,
+    }
+}
+
+fn schema_primary_type(node: &Value) -> String {
+    let mut raw = String::new();
+    match node.get("type") {
+        Some(Value::String(s)) => raw = s.clone(),
+        Some(Value::Array(a)) => {
+            if let Some(s) = a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .find(|s| !s.eq_ignore_ascii_case("null"))
+            {
+                raw = s.to_string();
+            }
+        }
+        _ => {}
+    }
+    if raw.is_empty() {
+        if node.get("properties").map(Value::is_object).unwrap_or(false) {
+            raw = "object".to_string();
+        } else if node.get("items").is_some() {
+            raw = "array".to_string();
+        } else {
+            raw = "string".to_string();
+        }
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "object" => "object",
+        "array" => "array",
+        "integer" => "integer",
+        "number" => "number",
+        "boolean" => "boolean",
+        "null" => "null",
+        _ => "string",
+    }
+    .to_string()
+}
+
+/// 轻量 Schema 净化：白名单关键字、剔除 `$schema`/`additionalProperties` 等跨厂 400 关键字、
+/// 对象巢深硬帽（`max_depth`）以及非必填键可空（Ollama/OpenAI/Anthropic 用联合型别，Gemini 用 nullable）。
+fn sanitize_schema_node(
+    protocol: AiProviderProtocol,
+    node: &Value,
+    depth: usize,
+    nullable_optional: bool,
+    max_depth: Option<usize>,
+    mark_optional: bool,
+) -> Value {
+    let ty = schema_primary_type(node);
+    let mut out = Map::new();
+    if let Some(desc) = node.get("description").and_then(Value::as_str) {
+        if !desc.is_empty() {
+            out.insert("description".to_string(), json!(desc));
+        }
+    }
+    let declared_null = schema_declares_null(node);
+    let nullable = nullable_optional || declared_null;
+    // 超出巢深帽的对象/数组退化为标量字符串，防止弱模型协议栈溢出或 400。
+    if let Some(limit) = max_depth {
+        if depth > limit && (ty == "object" || ty == "array") {
+            let scalar_ty = if protocol == AiProviderProtocol::Gemini {
+                "STRING"
+            } else {
+                "string"
+            };
+            out.insert("type".to_string(), json!(scalar_ty));
+            if mark_optional && nullable {
+                insert_nullable_marker(protocol, &mut out, mark_optional, nullable);
+            }
+            return Value::Object(out);
+        }
+    }
+    let emitted_ty = if protocol == AiProviderProtocol::Gemini {
+        ty.to_ascii_uppercase()
+    } else {
+        ty.clone()
+    };
+    out.insert("type".to_string(), json!(emitted_ty));
+    if let Some(enum_values) = node.get("enum").and_then(Value::as_array) {
+        let keep_enum = if protocol == AiProviderProtocol::Gemini {
+            ty == "string" && enum_values.iter().all(Value::is_string)
+        } else {
+            !enum_values.is_empty()
+        };
+        if keep_enum {
+            out.insert("enum".to_string(), Value::Array(enum_values.clone()));
+        }
+    }
+    match ty.as_str() {
+        "object" => {
+            let required_keys: Vec<String> = node
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut props_out = Map::new();
+            if let Some(props) = node.get("properties").and_then(Value::as_object) {
+                for (key, value) in props {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let is_required = required_keys.iter().any(|r| r == key);
+                    let child = sanitize_schema_node(
+                        protocol,
+                        value,
+                        depth + 1,
+                        !is_required,
+                        max_depth,
+                        mark_optional,
+                    );
+                    props_out.insert(key.clone(), child);
+                }
+            }
+            let present: Vec<String> = props_out.keys().cloned().collect();
+            if !props_out.is_empty() {
+                out.insert("properties".to_string(), Value::Object(props_out));
+            }
+            let required_out: Vec<Value> = required_keys
+                .iter()
+                .filter(|k| present.iter().any(|p| p == *k))
+                .map(|k| json!(k))
+                .collect();
+            if !required_out.is_empty() {
+                out.insert("required".to_string(), Value::Array(required_out));
+            }
+        }
+        "array" => {
+            if let Some(items) = node.get("items") {
+                let item_node = if let Some(arr) = items.as_array() {
+                    arr.first().unwrap_or(&Value::Null)
+                } else {
+                    items
+                };
+                if !item_node.is_null() {
+                    out.insert(
+                        "items".to_string(),
+                        sanitize_schema_node(
+                            protocol,
+                            item_node,
+                            depth + 1,
+                            false,
+                            max_depth,
+                            mark_optional,
+                        ),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    if mark_optional {
+        insert_nullable_marker(protocol, &mut out, mark_optional, nullable);
+    } else if declared_null {
+        insert_nullable_marker(protocol, &mut out, false, true);
+    }
+    Value::Object(out)
+}
+
+fn insert_nullable_marker(
+    protocol: AiProviderProtocol,
+    out: &mut Map<String, Value>,
+    _mark_optional: bool,
+    nullable: bool,
+) {
+    if !nullable {
+        return;
+    }
+    if protocol == AiProviderProtocol::Gemini {
+        out.insert("nullable".to_string(), json!(true));
+        return;
+    }
+    let Some(current) = out.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    if current == "null" || current == "NULL" {
+        return;
+    }
+    out.insert("type".to_string(), json!([current, "null"]));
+}
+
+fn sanitize_tool_parameters(protocol: AiProviderProtocol, parameters: &Value) -> Value {
+    let raw = if parameters.is_object() {
+        parameters.clone()
+    } else {
+        json!({"type": "object", "properties": {}})
+    };
+    sanitize_schema_node(protocol, &raw, 0, false, Some(2), true)
+}
+
+fn build_native_tool_definitions(
+    protocol: AiProviderProtocol,
+    tools: &[Value],
+) -> Result<Vec<Value>, IpcError> {
+    let mut defs = Vec::new();
+    for tool in tools {
+        let Some(name) = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let desc = tool
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let raw_params = tool
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        let params = sanitize_tool_parameters(protocol, &raw_params);
+        match protocol {
+            AiProviderProtocol::OllamaNative | AiProviderProtocol::OpenaiCompat => {
+                defs.push(json!({
+                    "type": "function",
+                    "function": {"name": name, "description": desc, "parameters": params}
+                }));
+            }
+            AiProviderProtocol::Anthropic => {
+                defs.push(json!({
+                    "name": name,
+                    "description": desc,
+                    "input_schema": params
+                }));
+            }
+            AiProviderProtocol::Gemini => {
+                defs.push(json!({
+                    "name": name,
+                    "description": desc,
+                    "parameters": params
+                }));
+            }
+        }
+    }
+    if defs.is_empty() {
+        return Err(IpcError::validation_failed(
+            "工具轮请求至少需要一个有效的工具定义",
+        ));
+    }
+    if protocol == AiProviderProtocol::Gemini {
+        Ok(vec![json!({"functionDeclarations": defs})])
+    } else {
+        Ok(defs)
+    }
+}
+
+fn normalize_tool_arguments(raw: &Value) -> Option<Value> {
+    match raw {
+        Value::Object(_) => Some(raw.clone()),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Some(json!({}))
+            } else {
+                serde_json::from_str::<Value>(t)
+                    .ok()
+                    .filter(Value::is_object)
+            }
+        }
+        Value::Null => Some(json!({})),
+        _ => None,
+    }
+}
+
+fn canonical_tool_calls(msg: &Value) -> Vec<AiToolCall> {
+    let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut calls = Vec::new();
+    for (index, item) in arr.iter().enumerate() {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| item.pointer("/function/name").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let raw_args = item
+            .get("arguments")
+            .or_else(|| item.pointer("/function/arguments"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let Some(arguments) = normalize_tool_arguments(&raw_args) else {
+            continue;
+        };
+        let raw_id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        let id = if raw_id.is_empty() {
+            format!("call_{index}")
+        } else {
+            raw_id.to_string()
+        };
+        calls.push(AiToolCall {
+            id,
+            name,
+            arguments,
+        });
+    }
+    calls
+}
+
+fn message_field_str<'a>(msg: &'a Value, key: &str) -> &'a str {
+    msg.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn translate_openai_messages(system_prompt: &str, messages: &[Value]) -> Vec<Value> {
+    let mut out = vec![json!({"role": "system", "content": system_prompt})];
+    for msg in messages {
+        let role = message_field_str(msg, "role");
+        let content = message_field_str(msg, "content");
+        match role {
+            "user" => out.push(json!({"role": "user", "content": content})),
+            "assistant" => {
+                let calls = canonical_tool_calls(msg);
+                if calls.is_empty() {
+                    out.push(json!({"role": "assistant", "content": content}));
+                } else {
+                    let tc: Vec<Value> = calls
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.id,
+                                "type": "function",
+                                "function": {
+                                    "name": c.name,
+                                    "arguments": serde_json::to_string(&c.arguments)
+                                        .unwrap_or_else(|_| "{}".to_string())
+                                }
+                            })
+                        })
+                        .collect();
+                    let content_val = if content.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(content)
+                    };
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": content_val,
+                        "tool_calls": tc
+                    }));
+                }
+            }
+            "tool" => {
+                let mut m = Map::new();
+                m.insert("role".to_string(), json!("tool"));
+                m.insert("content".to_string(), json!(content));
+                let id = message_field_str(msg, "tool_call_id");
+                if !id.is_empty() {
+                    m.insert("tool_call_id".to_string(), json!(id));
+                }
+                let name = message_field_str(msg, "name");
+                if !name.is_empty() {
+                    m.insert("name".to_string(), json!(name));
+                }
+                out.push(Value::Object(m));
+            }
+            "system" => out.push(json!({"role": "system", "content": content})),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn translate_ollama_messages(system_prompt: &str, messages: &[Value]) -> Vec<Value> {
+    let mut out = vec![json!({"role": "system", "content": system_prompt})];
+    for msg in messages {
+        let role = message_field_str(msg, "role");
+        let content = message_field_str(msg, "content");
+        match role {
+            "user" => out.push(json!({"role": "user", "content": content})),
+            "assistant" => {
+                let calls = canonical_tool_calls(msg);
+                if calls.is_empty() {
+                    out.push(json!({"role": "assistant", "content": content}));
+                } else {
+                    let tc: Vec<Value> = calls
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.id,
+                                "type": "function",
+                                "function": {"name": c.name, "arguments": c.arguments}
+                            })
+                        })
+                        .collect();
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": tc
+                    }));
+                }
+            }
+            "tool" => {
+                let mut m = Map::new();
+                m.insert("role".to_string(), json!("tool"));
+                m.insert("content".to_string(), json!(content));
+                let name = message_field_str(msg, "name");
+                if !name.is_empty() {
+                    m.insert("tool_name".to_string(), json!(name));
+                    m.insert("name".to_string(), json!(name));
+                }
+                let id = message_field_str(msg, "tool_call_id");
+                if !id.is_empty() {
+                    m.insert("tool_call_id".to_string(), json!(id));
+                }
+                out.push(Value::Object(m));
+            }
+            "system" => out.push(json!({"role": "system", "content": content})),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_anthropic_blocks(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    if let Some(last) = out.last_mut() {
+        if last.get("role").and_then(Value::as_str) == Some(role) {
+            if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
+                arr.extend(blocks);
+                return;
+            }
+        }
+    }
+    out.push(json!({"role": role, "content": blocks}));
+}
+
+fn translate_anthropic_messages(messages: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        let role = message_field_str(msg, "role");
+        let content = message_field_str(msg, "content");
+        match role {
+            "user" => {
+                push_anthropic_blocks(
+                    &mut out,
+                    "user",
+                    vec![json!({"type": "text", "text": content})],
+                );
+            }
+            "assistant" => {
+                let calls = canonical_tool_calls(msg);
+                let mut blocks = Vec::new();
+                if !content.is_empty() || calls.is_empty() {
+                    blocks.push(json!({"type": "text", "text": content}));
+                }
+                for (ci, c) in calls.iter().enumerate() {
+                    let id = if c.id.is_empty() {
+                        format!("toolu_{idx}_{ci}")
+                    } else {
+                        c.id.clone()
+                    };
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": id,
+                        "name": c.name,
+                        "input": c.arguments
+                    }));
+                }
+                push_anthropic_blocks(&mut out, "assistant", blocks);
+            }
+            "tool" => {
+                let raw_id = message_field_str(msg, "tool_call_id");
+                let id = if raw_id.is_empty() {
+                    format!("toolu_{idx}")
+                } else {
+                    raw_id.to_string()
+                };
+                push_anthropic_blocks(
+                    &mut out,
+                    "user",
+                    vec![json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": content
+                    })],
+                );
+            }
+            "system" => {}
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_gemini_parts(out: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
+    if let Some(last) = out.last_mut() {
+        if last.get("role").and_then(Value::as_str) == Some(role) {
+            if let Some(arr) = last.get_mut("parts").and_then(Value::as_array_mut) {
+                arr.extend(parts);
+                return;
+            }
+        }
+    }
+    out.push(json!({"role": role, "parts": parts}));
+}
+
+fn resolve_tool_result_name(messages: &[Value], idx: usize, msg: &Value) -> String {
+    let name = message_field_str(msg, "name").trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    let id = message_field_str(msg, "tool_call_id").trim();
+    if !id.is_empty() {
+        for prev in messages[..idx].iter().rev() {
+            if message_field_str(prev, "role") != "assistant" {
+                continue;
+            }
+            for call in canonical_tool_calls(prev) {
+                if call.id == id {
+                    return call.name;
+                }
+            }
+        }
+    }
+    "tool".to_string()
+}
+
+fn gemini_tool_response(content: &str) -> Value {
+    let trimmed = content.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if value.is_object() {
+            return value;
+        }
+    }
+    json!({"result": content})
+}
+
+fn translate_gemini_messages(messages: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        let role = message_field_str(msg, "role");
+        let content = message_field_str(msg, "content");
+        match role {
+            "user" => push_gemini_parts(&mut out, "user", vec![json!({"text": content})]),
+            "assistant" => {
+                let calls = canonical_tool_calls(msg);
+                let mut parts = Vec::new();
+                if !content.is_empty() || calls.is_empty() {
+                    parts.push(json!({"text": content}));
+                }
+                for c in &calls {
+                    parts.push(json!({
+                        "functionCall": {"name": c.name, "args": c.arguments}
+                    }));
+                }
+                push_gemini_parts(&mut out, "model", parts);
+            }
+            "tool" => {
+                let name = resolve_tool_result_name(messages, idx, msg);
+                push_gemini_parts(
+                    &mut out,
+                    "user",
+                    vec![json!({
+                        "functionResponse": {
+                            "name": name,
+                            "response": gemini_tool_response(content)
+                        }
+                    })],
+                );
+            }
+            "system" => {}
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 构造工具轮 HTTP 请求（默认 Ollama num_ctx=16384；工具轮绝不携带 format/response_format）。
+#[allow(dead_code)]
+pub fn build_tool_http_request(
+    protocol: AiProviderProtocol,
+    host: &str,
+    port: u16,
+    base_path: &str,
+    model_id: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_tokens: u32,
+    api_key: Option<&str>,
+) -> Result<Zeroizing<String>, IpcError> {
+    build_tool_http_request_with_config(
+        protocol,
+        host,
+        port,
+        base_path,
+        model_id,
+        system_prompt,
+        messages,
+        tools,
+        max_tokens,
+        api_key,
+        None,
+    )
+}
+
+/// 可配置 Ollama `num_ctx` 的工具轮请求构造入口（夹取至 [16384, 32768]）。
+#[allow(clippy::too_many_arguments)]
+pub fn build_tool_http_request_with_config(
+    protocol: AiProviderProtocol,
+    host: &str,
+    port: u16,
+    base_path: &str,
+    model_id: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_tokens: u32,
+    api_key: Option<&str>,
+    ollama_num_ctx: Option<u32>,
+) -> Result<Zeroizing<String>, IpcError> {
+    assert_ollama_model_is_local(protocol, model_id, None)?;
+    let guarded_system = format!("{system_prompt}{TOOL_SERIAL_GUARD}");
+    let native_tools = build_native_tool_definitions(protocol, tools)?;
+    let (path, body, extra_headers) = match protocol {
+        AiProviderProtocol::OllamaNative => {
+            let p = if base_path.is_empty() {
+                "/api/chat".to_string()
+            } else {
+                format!("{base_path}/api/chat")
+            };
+            let body = json!({
+                "model": model_id,
+                "stream": false,
+                "messages": translate_ollama_messages(&guarded_system, messages),
+                "tools": native_tools,
+                "options": {
+                    "num_predict": max_tokens,
+                    "num_ctx": resolve_ollama_tool_num_ctx(ollama_num_ctx)
+                }
+            });
+            (p, body, String::new())
+        }
+        AiProviderProtocol::OpenaiCompat => {
+            let p = if base_path.is_empty() {
+                "/v1/chat/completions".to_string()
+            } else if base_path.ends_with("/chat/completions") {
+                base_path.to_string()
+            } else {
+                format!("{base_path}/chat/completions")
+            };
+            let mut body = json!({
+                "model": model_id,
+                "stream": false,
+                "max_tokens": max_tokens,
+                "messages": translate_openai_messages(&guarded_system, messages),
+                "tools": native_tools
+            });
+            if is_step5_model(model_id) {
+                body["reasoning_effort"] = json!("low");
+            }
+            let auth = api_key
+                .filter(|k| !k.is_empty())
+                .map(|k| format!("Authorization: Bearer {k}\r\n"))
+                .unwrap_or_default();
+            (p, body, auth)
+        }
+        AiProviderProtocol::Anthropic => {
+            let p = if base_path.is_empty() {
+                "/v1/messages".to_string()
+            } else if base_path.ends_with("/messages") {
+                base_path.to_string()
+            } else {
+                format!("{base_path}/messages")
+            };
+            let body = json!({
+                "model": model_id,
+                "max_tokens": max_tokens,
+                "system": guarded_system,
+                "messages": translate_anthropic_messages(messages),
+                "tools": native_tools
+            });
+            let mut hdr = String::from("anthropic-version: 2023-06-01\r\n");
+            if let Some(k) = api_key.filter(|k| !k.is_empty()) {
+                hdr.push_str(&format!("x-api-key: {k}\r\n"));
+            }
+            (p, body, hdr)
+        }
+        AiProviderProtocol::Gemini => {
+            let prefix = if base_path.is_empty() {
+                "/v1beta".to_string()
+            } else {
+                base_path.to_string()
+            };
+            let p = format!("{prefix}/models/{model_id}:generateContent");
+            let body = json!({
+                "system_instruction": {"parts": [{"text": guarded_system}]},
+                "contents": translate_gemini_messages(messages),
+                "tools": native_tools,
+                "generationConfig": {"maxOutputTokens": max_tokens}
+            });
+            let auth = api_key
+                .filter(|k| !k.is_empty())
+                .map(|k| format!("x-goog-api-key: {k}\r\n"))
+                .unwrap_or_default();
+            (p, body, auth)
+        }
+    };
+    assemble_ai_http_request(host, port, &path, &extra_headers, &body)
+}
+
+/// 最终结构化草稿构建入口：与工具轮完全分离，不带 tools；Ollama 仅带 `format`。
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub fn build_final_draft_http_request(
+    protocol: AiProviderProtocol,
+    host: &str,
+    port: u16,
+    base_path: &str,
+    model_id: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    json_schema: &Value,
+    max_tokens: u32,
+    api_key: Option<&str>,
+) -> Result<Zeroizing<String>, IpcError> {
+    assert_ollama_model_is_local(protocol, model_id, None)?;
+    let (path, body, extra_headers) = match protocol {
+        AiProviderProtocol::OllamaNative => {
+            let p = if base_path.is_empty() {
+                "/api/chat".to_string()
+            } else {
+                format!("{base_path}/api/chat")
+            };
+            let body = json!({
+                "model": model_id,
+                "stream": false,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                "format": json_schema,
+                "options": {
+                    "num_predict": max_tokens,
+                    "num_ctx": OLLAMA_TOOL_MIN_NUM_CTX
+                }
+            });
+            (p, body, String::new())
+        }
+        AiProviderProtocol::OpenaiCompat => {
+            let p = if base_path.is_empty() {
+                "/v1/chat/completions".to_string()
+            } else if base_path.ends_with("/chat/completions") {
+                base_path.to_string()
+            } else {
+                format!("{base_path}/chat/completions")
+            };
+            let schema = sanitize_schema_node(protocol, json_schema, 0, false, None, false);
+            let mut body = json!({
+                "model": model_id,
+                "stream": false,
+                "max_tokens": max_tokens,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "final_draft", "schema": schema}
+                }
+            });
+            if is_step5_model(model_id) {
+                body["reasoning_effort"] = json!("low");
+            }
+            let auth = api_key
+                .filter(|k| !k.is_empty())
+                .map(|k| format!("Authorization: Bearer {k}\r\n"))
+                .unwrap_or_default();
+            (p, body, auth)
+        }
+        AiProviderProtocol::Anthropic => {
+            let p = if base_path.is_empty() {
+                "/v1/messages".to_string()
+            } else if base_path.ends_with("/messages") {
+                base_path.to_string()
+            } else {
+                format!("{base_path}/messages")
+            };
+            let schema = sanitize_schema_node(protocol, json_schema, 0, false, None, false);
+            let body = json!({
+                "model": model_id,
+                "max_tokens": max_tokens,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+                "output_config": {
+                    "format": {"type": "json_schema", "schema": schema}
+                }
+            });
+            let mut hdr = String::from("anthropic-version: 2023-06-01\r\n");
+            if let Some(k) = api_key.filter(|k| !k.is_empty()) {
+                hdr.push_str(&format!("x-api-key: {k}\r\n"));
+            }
+            (p, body, hdr)
+        }
+        AiProviderProtocol::Gemini => {
+            let prefix = if base_path.is_empty() {
+                "/v1beta".to_string()
+            } else {
+                base_path.to_string()
+            };
+            let p = format!("{prefix}/models/{model_id}:generateContent");
+            let schema = sanitize_schema_node(protocol, json_schema, 0, false, None, false);
+            let body = json!({
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {
+                    "maxOutputTokens": max_tokens,
+                    "responseMimeType": "application/json",
+                    "responseSchema": schema
+                }
+            });
+            let auth = api_key
+                .filter(|k| !k.is_empty())
+                .map(|k| format!("x-goog-api-key: {k}\r\n"))
+                .unwrap_or_default();
+            (p, body, auth)
+        }
+    };
+    assemble_ai_http_request(host, port, &path, &extra_headers, &body)
+}
+
+fn parse_native_ollama_tool_calls(val: &Value) -> Vec<AiToolCall> {
+    let Some(arr) = val.pointer("/message/tool_calls").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (index, item) in arr.iter().enumerate() {
+        let name = item
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("name").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let raw_args = item
+            .pointer("/function/arguments")
+            .or_else(|| item.get("arguments"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let Some(arguments) = normalize_tool_arguments(&raw_args) else {
+            continue;
+        };
+        let raw_id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        let id = if raw_id.is_empty() {
+            format!("call_{index}")
+        } else {
+            raw_id.to_string()
+        };
+        out.push(AiToolCall {
+            id,
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    out
+}
+
+fn parse_native_openai_tool_calls(val: &Value) -> Vec<AiToolCall> {
+    let Some(arr) = val
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (index, item) in arr.iter().enumerate() {
+        let name = item
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("name").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let raw_args = item
+            .pointer("/function/arguments")
+            .or_else(|| item.get("arguments"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let Some(arguments) = normalize_tool_arguments(&raw_args) else {
+            continue;
+        };
+        let raw_id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        let id = if raw_id.is_empty() {
+            format!("call_{index}")
+        } else {
+            raw_id.to_string()
+        };
+        out.push(AiToolCall {
+            id,
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    out
+}
+
+fn parse_native_anthropic_tool_calls(val: &Value) -> Vec<AiToolCall> {
+    let Some(arr) = val.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (index, block) in arr.iter().enumerate() {
+        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+            continue;
+        }
+        let name = block
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let raw_args = block.get("input").cloned().unwrap_or(Value::Null);
+        let Some(arguments) = normalize_tool_arguments(&raw_args) else {
+            continue;
+        };
+        let raw_id = block.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        let id = if raw_id.is_empty() {
+            format!("call_{index}")
+        } else {
+            raw_id.to_string()
+        };
+        out.push(AiToolCall {
+            id,
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    out
+}
+
+fn parse_native_gemini_tool_calls(val: &Value) -> Vec<AiToolCall> {
+    let Some(parts) = val
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let Some(fc) = part
+            .get("functionCall")
+            .or_else(|| part.get("function_call"))
+        else {
+            continue;
+        };
+        let name = fc
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let raw_args = fc
+            .get("args")
+            .or_else(|| fc.get("arguments"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let Some(arguments) = normalize_tool_arguments(&raw_args) else {
+            continue;
+        };
+        let raw_id = part
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| fc.get("id").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim();
+        let id = if raw_id.is_empty() {
+            format!("call_{index}")
+        } else {
+            raw_id.to_string()
+        };
+        out.push(AiToolCall {
+            id,
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    out
+}
+
+fn schema_type_names(schema: &Value) -> Vec<String> {
+    match schema.get("type") {
+        Some(Value::String(s)) => vec![s.to_ascii_lowercase()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.to_ascii_lowercase())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn enum_allows(schema: &Value, value: &Value) -> bool {
+    match schema.get("enum").and_then(Value::as_array) {
+        Some(arr) => arr.iter().any(|e| e == value),
+        None => true,
+    }
+}
+
+/// 对思考区兜底抽取的 arguments 做严格 Schema 校验：未知字段、缺必填、类型不符、enum 越界一律拒绝。
+fn validate_schema_value(schema: &Value, value: &Value) -> bool {
+    if value.is_null() {
+        if schema.get("nullable").and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+        return schema_type_names(schema).iter().any(|t| t == "null");
+    }
+    let types = schema_type_names(schema);
+    if types.is_empty() {
+        return false;
+    }
+    let ty = types
+        .iter()
+        .find(|t| t.as_str() != "null")
+        .map(String::as_str)
+        .unwrap_or("null");
+    match ty {
+        "object" => {
+            let Some(obj) = value.as_object() else {
+                return false;
+            };
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for key in required {
+                    if let Some(key) = key.as_str() {
+                        if !obj.contains_key(key) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            let props = schema.get("properties").and_then(Value::as_object);
+            for (key, val) in obj {
+                let Some(child) = props.and_then(|p| p.get(key)) else {
+                    return false;
+                };
+                if !validate_schema_value(child, val) {
+                    return false;
+                }
+            }
+            true
+        }
+        "array" => {
+            let Some(arr) = value.as_array() else {
+                return false;
+            };
+            match schema.get("items") {
+                Some(items) => arr.iter().all(|v| validate_schema_value(items, v)),
+                None => true,
+            }
+        }
+        "string" => {
+            let Some(s) = value.as_str() else {
+                return false;
+            };
+            let _ = s;
+            enum_allows(schema, value)
+        }
+        "integer" => {
+            (value.as_i64().is_some() || value.as_u64().is_some()) && enum_allows(schema, value)
+        }
+        "number" => value.is_number() && enum_allows(schema, value),
+        "boolean" => value.is_boolean() && enum_allows(schema, value),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+fn fenced_json_blocks(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("```") else {
+            break;
+        };
+        let block = &after[..end];
+        let trimmed = block.trim_start();
+        let inner = if let Some(nl) = trimmed.find('\n') {
+            let first = trimmed[..nl].trim();
+            if !first.is_empty()
+                && first
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                &trimmed[nl + 1..]
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+        let inner = inner.trim();
+        if !inner.is_empty() {
+            out.push(inner);
+        }
+        rest = &after[end + 3..];
+    }
+    out
+}
+
+fn balanced_json_fragments(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut j = i + 1;
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut found_end = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            if depth == 0 {
+                                found_end = Some(j);
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if let Some(end) = found_end {
+                out.push(&text[start..=end]);
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_json_candidates(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for block in fenced_json_blocks(text) {
+        if let Ok(v) = serde_json::from_str::<Value>(block) {
+            if v.is_object() {
+                out.push(v);
+            }
+        }
+    }
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if v.is_object() {
+                out.push(v);
+            }
+        }
+    }
+    for frag in balanced_json_fragments(text) {
+        if let Ok(v) = serde_json::from_str::<Value>(frag) {
+            if v.is_object() {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn validate_fallback_candidate(
+    candidate: &Value,
+    tools: &[Value],
+    protocol: AiProviderProtocol,
+) -> Option<AiToolCall> {
+    let obj = candidate.as_object()?;
+    for key in obj.keys() {
+        if key != "name" && key != "tool" && key != "arguments" {
+            return None;
+        }
+    }
+    let name = match (obj.get("name"), obj.get("tool")) {
+        (Some(a), None) | (None, Some(a)) => a.as_str()?,
+        (Some(a), Some(b)) => {
+            let a = a.as_str()?;
+            let b = b.as_str()?;
+            if a == b {
+                a
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let name = name.trim();
+    if !TOOL_FALLBACK_WHITELIST.contains(&name) {
+        return None;
+    }
+    let tool = tools
+        .iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(name))?;
+    let raw_args = match obj.get("arguments") {
+        Some(v) => v.clone(),
+        None => json!({}),
+    };
+    if !raw_args.is_object() {
+        return None;
+    }
+    let parameters = tool
+        .get("parameters")
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    let schema = sanitize_tool_parameters(protocol, &parameters);
+    if !validate_schema_value(&schema, &raw_args) {
+        return None;
+    }
+    Some(AiToolCall {
+        id: "fallback_0".to_string(),
+        name: name.to_string(),
+        arguments: raw_args,
+    })
+}
+
+fn fallback_tool_call_from_texts(
+    texts: &[&str],
+    tools: &[Value],
+    protocol: AiProviderProtocol,
+) -> Option<AiToolCall> {
+    for text in texts {
+        if text.trim().is_empty() {
+            continue;
+        }
+        for candidate in extract_json_candidates(text) {
+            if let Some(call) = validate_fallback_candidate(&candidate, tools, protocol) {
+                return Some(call);
+            }
+        }
+    }
+    None
+}
+
+/// 解析 4 协议工具轮响应：原生 tool_calls / tool_use / functionCall 优先；
+/// 原生为空时扫描正文与 Ollama `message.thinking` 的受控工具 JSON 兜底；一次最多返回 1 个调用。
+pub fn parse_tool_protocol_response(
+    protocol: AiProviderProtocol,
+    raw_http: &[u8],
+    tools: &[Value],
+) -> Result<AiToolTurnResult, IpcError> {
+    let val = decode_ai_json_response(raw_http)?;
+    let mut result = AiToolTurnResult::default();
+    match protocol {
+        AiProviderProtocol::OllamaNative => {
+            let text = val
+                .pointer("/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let thinking = val
+                .pointer("/message/thinking")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let pt = val
+                .get("prompt_eval_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ct = val.get("eval_count").and_then(Value::as_u64).unwrap_or(0);
+            let native = parse_native_ollama_tool_calls(&val);
+            result.prompt_tokens = pt;
+            result.completion_tokens = ct;
+            result.total_tokens = pt.saturating_add(ct);
+            result.text = text;
+            if let Some(first) = native.into_iter().next() {
+                result.tool_calls = vec![first];
+            } else {
+                let fallback = fallback_tool_call_from_texts(
+                    &[result.text.as_str(), thinking.as_str()],
+                    tools,
+                    protocol,
+                );
+                if let Some(call) = fallback {
+                    result.tool_calls = vec![call];
+                    result.thinking_fallback = true;
+                }
+            }
+            if result.text.is_empty() && result.tool_calls.is_empty() {
+                return Err(IpcError::storage("Ollama 返回空回复"));
+            }
+        }
+        AiProviderProtocol::OpenaiCompat => {
+            let text = val
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let pt = val
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ct = val
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tt = val
+                .pointer("/usage/total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| pt.saturating_add(ct));
+            let native = parse_native_openai_tool_calls(&val);
+            result.prompt_tokens = pt;
+            result.completion_tokens = ct;
+            result.total_tokens = tt;
+            result.text = text;
+            if let Some(first) = native.into_iter().next() {
+                result.tool_calls = vec![first];
+            } else {
+                let fallback = fallback_tool_call_from_texts(
+                    &[result.text.as_str()],
+                    tools,
+                    protocol,
+                );
+                if let Some(call) = fallback {
+                    result.tool_calls = vec![call];
+                    result.thinking_fallback = true;
+                }
+            }
+            if result.text.is_empty() && result.tool_calls.is_empty() {
+                return Err(IpcError::storage("OpenAI 兼容接口返回空回复"));
+            }
+        }
+        AiProviderProtocol::Anthropic => {
+            let mut text_parts: Vec<&str> = Vec::new();
+            if let Some(arr) = val.get("content").and_then(Value::as_array) {
+                for block in arr {
+                    if block.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            if !t.is_empty() {
+                                text_parts.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            let text = text_parts.join("\n").trim().to_string();
+            let pt = val
+                .pointer("/usage/input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ct = val
+                .pointer("/usage/output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let native = parse_native_anthropic_tool_calls(&val);
+            result.prompt_tokens = pt;
+            result.completion_tokens = ct;
+            result.total_tokens = pt.saturating_add(ct);
+            result.text = text;
+            if let Some(first) = native.into_iter().next() {
+                result.tool_calls = vec![first];
+            } else {
+                let fallback = fallback_tool_call_from_texts(
+                    &[result.text.as_str()],
+                    tools,
+                    protocol,
+                );
+                if let Some(call) = fallback {
+                    result.tool_calls = vec![call];
+                    result.thinking_fallback = true;
+                }
+            }
+            if result.text.is_empty() && result.tool_calls.is_empty() {
+                return Err(IpcError::storage("Anthropic 接口返回空回复"));
+            }
+        }
+        AiProviderProtocol::Gemini => {
+            let mut text_parts: Vec<&str> = Vec::new();
+            if let Some(parts) = val
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                        if !t.is_empty() {
+                            text_parts.push(t);
+                        }
+                    }
+                }
+            }
+            let text = text_parts.join("\n").trim().to_string();
+            let pt = val
+                .pointer("/usageMetadata/promptTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ct = val
+                .pointer("/usageMetadata/candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tt = val
+                .pointer("/usageMetadata/totalTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| pt.saturating_add(ct));
+            let native = parse_native_gemini_tool_calls(&val);
+            result.prompt_tokens = pt;
+            result.completion_tokens = ct;
+            result.total_tokens = tt;
+            result.text = text;
+            if let Some(first) = native.into_iter().next() {
+                result.tool_calls = vec![first];
+            } else {
+                let fallback = fallback_tool_call_from_texts(
+                    &[result.text.as_str()],
+                    tools,
+                    protocol,
+                );
+                if let Some(call) = fallback {
+                    result.tool_calls = vec![call];
+                    result.thinking_fallback = true;
+                }
+            }
+            if result.text.is_empty() && result.tool_calls.is_empty() {
+                return Err(IpcError::storage("Gemini 接口返回空回复"));
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, IpcError> {
     let mut out = Vec::new();
     let mut rest = raw;
@@ -968,6 +2561,136 @@ pub fn prepare_provider_invocation(
     })
 }
 
+/// 阶段 1（短持锁）预备工具轮：执行全部安全闸门，但不对已脱敏 messages/system 二次 tokenize。
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_tool_invocation(
+    session: &VaultSession,
+    provider: &AiProviderDto,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    session_id: Option<&str>,
+    now_ms: i64,
+) -> Result<PreparedAiToolInvocation, IpcError> {
+    let route_tier = if is_l1_loopback_provider(provider.protocol, &provider.base_url) {
+        "L1_LOOPBACK"
+    } else {
+        "L2_BYOK"
+    };
+
+    // 1. 全防窥态门禁（L2 强制阻断，L1 放行）
+    if let Err(err) = assert_privacy_mask_allows_provider(provider.protocol, &provider.base_url) {
+        let _ = repo_ai::insert_ai_trace(
+            &session.db,
+            &NewAiTrace {
+                session_id,
+                provider_id: Some(&provider.id),
+                protocol: provider.protocol.as_str(),
+                model_id: &provider.model_id,
+                route_tier,
+                outcome: "blocked",
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                latency_ms: 0,
+                cred_sha256_prefix: None,
+                airlock_redacted_count: 0,
+                detail: "PRIVACY_MASK_BLOCKED",
+                created_at: now_ms,
+            },
+        );
+        return Err(err);
+    }
+
+    // 1.5 Ollama :cloud 远程路由硬拦截（零静默出境）
+    if let Err(err) = assert_ollama_model_is_local(
+        provider.protocol,
+        &provider.model_id,
+        provider.fast_model_id.as_deref(),
+    ) {
+        let _ = repo_ai::insert_ai_trace(
+            &session.db,
+            &NewAiTrace {
+                session_id,
+                provider_id: Some(&provider.id),
+                protocol: provider.protocol.as_str(),
+                model_id: &provider.model_id,
+                route_tier,
+                outcome: "blocked",
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                latency_ms: 0,
+                cred_sha256_prefix: None,
+                airlock_redacted_count: 0,
+                detail: "OLLAMA_CLOUD_MODEL_BLOCKED",
+                created_at: now_ms,
+            },
+        );
+        return Err(err);
+    }
+
+    // 2. 端点与反 SSRF 校验
+    let endpoint = parse_and_validate_endpoint(provider.protocol, &provider.base_url)?;
+
+    // 3. 每日 Token 预算软上限校验
+    enforce_daily_token_budget(session, provider, now_ms, session_id)?;
+
+    // 4. 凭据单源：仅金库凭据实体，或 L1 本地回环无凭据。
+    let (api_key_zeroizing, cred_fp) = {
+        let (vault_key, vault_fp) =
+            resolve_provider_credential(session, provider.credential_entity_id.as_deref())?;
+        if vault_key.is_none() && !is_l1_loopback_provider(provider.protocol, &provider.base_url) {
+            return Err(IpcError {
+                code: IpcErrorCode::ValidationFailed,
+                message: "外部 AI Provider 必须绑定金库凭据实体 credential_entity_id 后才能调用（Step-5 需绑定存放 StepFun API Key 的凭据实体）".to_string(),
+                detail: Some("PROVIDER_CREDENTIAL_MISSING".to_string()),
+            });
+        }
+        (vault_key, vault_fp)
+    };
+
+    // 5. 编排器已用 Airlock 脱敏：不再 tokenize，计数记 0。
+    let sanitized_sys = system_prompt.to_string();
+    let sanitized_prompt = messages
+        .iter()
+        .rev()
+        .find(|m| message_field_str(m, "role") == "user")
+        .map(|m| message_field_str(m, "content").to_string())
+        .unwrap_or_default();
+    let airlock_redacted_count = 0u32;
+
+    // 6. 构造协议报文并立即 drop(api_key_zeroizing)
+    let wire = build_tool_http_request_with_config(
+        provider.protocol,
+        &endpoint.host,
+        endpoint.port,
+        &endpoint.base_path,
+        &provider.model_id,
+        &sanitized_sys,
+        messages,
+        tools,
+        provider.max_tokens,
+        api_key_zeroizing.as_ref().map(|z| z.as_str()),
+        None,
+    )?;
+    drop(api_key_zeroizing);
+
+    let timeout = Duration::from_millis(provider.timeout_ms.clamp(1_000, 120_000));
+    Ok(PreparedAiToolInvocation {
+        provider: provider.clone(),
+        endpoint,
+        route_tier,
+        session_id: session_id.map(ToString::to_string),
+        cred_sha256_prefix: cred_fp,
+        airlock_redacted_count,
+        sanitized_prompt,
+        timeout,
+        wire,
+        tools: tools.to_vec(),
+    })
+}
+
 /// 连通性健康探针预备快捷入口。
 pub fn prepare_provider_connection_test(
     session: &VaultSession,
@@ -1011,6 +2734,49 @@ pub fn execute_prepared_invocation(prepared: PreparedAiInvocation) -> ExecutedAi
     let outcome = raw_resp.and_then(|bytes| parse_protocol_response(provider.protocol, &bytes));
 
     ExecutedAiInvocation {
+        provider,
+        route_tier,
+        session_id,
+        cred_sha256_prefix,
+        airlock_redacted_count,
+        sanitized_prompt,
+        latency_ms,
+        outcome,
+    }
+}
+
+/// 阶段 2 · 无锁后台出网（工具轮）：发送请求后立刻 `drop(wire)` 零化内存，再解析协议响应。
+pub fn execute_prepared_tool_invocation(
+    prepared: PreparedAiToolInvocation,
+) -> ExecutedAiToolInvocation {
+    let PreparedAiToolInvocation {
+        provider,
+        endpoint,
+        route_tier,
+        session_id,
+        cred_sha256_prefix,
+        airlock_redacted_count,
+        sanitized_prompt,
+        timeout,
+        wire,
+        tools,
+    } = prepared;
+
+    let started = Instant::now();
+    let raw_resp = send_ai_http_request(
+        &endpoint,
+        provider.proxy_mode,
+        provider.proxy_url.as_deref(),
+        timeout,
+        &wire,
+    );
+    drop(wire);
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let outcome = raw_resp.and_then(|bytes| {
+        parse_tool_protocol_response(provider.protocol, &bytes, &tools)
+    });
+
+    ExecutedAiToolInvocation {
         provider,
         route_tier,
         session_id,

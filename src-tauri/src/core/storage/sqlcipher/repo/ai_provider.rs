@@ -317,6 +317,53 @@ pub fn append_sanitized_ai_message(
     Ok(msg_id)
 }
 
+/// WO-AG-02 · 多轮脱敏回灌记录（仅已脱敏正文；绝不返回原始载荷）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentAiMessage {
+    pub role: String,
+    pub sanitized_body: String,
+    pub airlock_redacted_count: u32,
+    pub created_at: i64,
+}
+
+/// 取同一会话最近 `limit` 条已脱敏消息，按时间正序返回（最旧在前、最新在后）。
+pub fn list_recent_ai_messages(
+    db: &SqlCipherDb,
+    session_id: &str,
+    limit: u32,
+) -> RepoResult<Vec<RecentAiMessage>> {
+    let cap = limit.clamp(1, 32) as i64;
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT role, sanitized_body, airlock_redacted_count, created_at
+             FROM (
+                 SELECT rowid AS rid, role, sanitized_body, airlock_redacted_count, created_at
+                 FROM ai_messages
+                 WHERE session_id = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?2
+             )
+             ORDER BY created_at ASC, rid ASC;",
+        )
+        .map_err(|e| RepoError::Storage(format!("查询 ai_messages 历史失败: {e}")))?;
+    let rows = stmt
+        .query_map(params![session_id, cap], |row| {
+            Ok(RecentAiMessage {
+                role: row.get(0)?,
+                sanitized_body: row.get(1)?,
+                airlock_redacted_count: row.get::<_, i64>(2)?.max(0) as u32,
+                created_at: row.get(3)?,
+            })
+        })
+        .map_err(|e| RepoError::Storage(format!("读取 ai_messages 历史失败: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| RepoError::Storage(format!("解析 ai_messages 历史失败: {e}")))?);
+    }
+    Ok(out)
+}
+
 pub fn list_ai_sessions(db: &SqlCipherDb, limit: u32) -> RepoResult<Vec<AiSessionDto>> {
     let cap = limit.clamp(1, 100) as i64;
     let mut stmt = db

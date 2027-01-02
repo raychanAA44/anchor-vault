@@ -42,29 +42,17 @@ pub async fn vault_run_console_command(
     run_console_command_async(state.inner(), request, local_engine::DEFAULT_OLLAMA_PORT).await
 }
 
-/// WO-AG-01 P0-3：控制台三段式编排（短持锁预备 → `spawn_blocking` 锁外推理 → epoch 核验后短持锁提交）。
-/// 在途 Provider / Ollama 推理不持有会话锁：`lock()` 可立即完成；锁屏后阶段 3 返回 `CryptoLocked` 且零写入。
+/// WO-AG-02：先锁外探活（`/api/tags` 绝不进入 `with_session`），再三段式短锁预备 → 锁外多步工具循环 → epoch 核验提交。
 pub(crate) async fn run_console_command_async(
     runtime: &VaultRuntime,
     request: ConsoleRunRequest,
     ollama_port: u16,
 ) -> Result<ConsoleRunResponse, IpcError> {
-    let (epoch, plan) = runtime.with_session_epoch(|session, epoch| {
-        Ok((
-            epoch,
-            local_engine::prepare_console_turn(session, &request, ollama_port)?,
-        ))
-    })?;
-    if let local_engine::ConsoleTurnPlan::Ready(response) = plan {
-        return Ok(response);
-    }
-    let executed =
-        tauri::async_runtime::spawn_blocking(move || local_engine::execute_console_turn(plan))
-            .await
-            .map_err(join_error)?;
-    runtime.with_session_epoch_checked(epoch, |session, _epoch| {
-        local_engine::finalize_console_turn(session, executed)
-    })
+    let probe = tauri::async_runtime::spawn_blocking(move || ollama::probe_ollama_port(ollama_port))
+        .await
+        .map_err(join_error)?;
+    local_engine::orchestrator::run_console_turn_with_probe(runtime, request, probe, ollama_port)
+        .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -973,9 +961,9 @@ mod console_three_phase_tests {
         let release_rx = Arc::new(Mutex::new(release_rx));
 
         let server = std::thread::spawn(move || {
-            // 连接 1：阶段 1 probe GET /api/tags；连接 2：阶段 2 discover GET /api/tags；
-            // 连接 3：阶段 2 POST /api/chat（收到请求后挂起，直到测试放行才回包）。
-            for _ in 0..3 {
+            // 连接 1：锁外 probe GET /api/tags；连接 2：探活 GET /api/ps；连接 3：discover GET /api/tags；
+            // 连接 4：lock-out POST /api/chat（收到请求后挂起，直到测试放行才回包）。
+            for _ in 0..4 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -997,6 +985,15 @@ mod console_three_phase_tests {
                 let req_str = String::from_utf8_lossy(&req_buf).to_string();
                 if req_str.starts_with("GET /api/tags") {
                     let body = r#"{"models":[{"name":"qwen2.5:7b"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                } else if req_str.starts_with("GET /api/ps") {
+                    let body = r#"{"models":[]}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                         body.len(),
@@ -1030,6 +1027,7 @@ mod console_three_phase_tests {
                 &rt_thread,
                 ConsoleRunRequest {
                     prompt: "请总结我当前的账号安全策略".to_string(),
+                    session_id: None,
                     route_mode: Some("local".to_string()),
                     target_platform_name: None,
                     target_group_id: None,
@@ -1103,6 +1101,104 @@ mod console_three_phase_tests {
         );
         drop(rt2);
         let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WO-AG-02 阶段 1 零 socket 红队：`/api/tags` 探活挂起发生在会话锁外，期间 `with_session`/`lock()` 均立即可得。
+    #[test]
+    fn wo_ag_02_phase1_probe_hang_does_not_hold_session_lock() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (probe_started_tx, probe_started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf).to_string();
+                assert!(req_str.starts_with("GET /api/tags"), "unexpected probe request: {req_str}");
+                let _ = probe_started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(15));
+                let body = r#"{"models":[{"name":"qwen2.5:7b"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let (dir, rt) = wo_ag_01_make_unlocked_runtime("probe-hang");
+        let rt = Arc::new(rt);
+        let rt_thread = Arc::clone(&rt);
+        let handle = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(run_console_command_async(
+                &rt_thread,
+                ConsoleRunRequest {
+                    prompt: "请总结我当前的账号安全策略".to_string(),
+                    session_id: None,
+                    route_mode: Some("local".to_string()),
+                    target_platform_name: None,
+                    target_group_id: None,
+                    current_slots: None,
+                },
+                port,
+            ))
+        });
+        probe_started_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("Ollama /api/tags probe request must reach mock while holding no session lock");
+
+        let session_started = Instant::now();
+        rt.with_session(|_| Ok(())).expect("with_session must be available while probe hangs");
+        let session_elapsed = session_started.elapsed();
+        assert!(session_elapsed < Duration::from_millis(100), "with_session blocked {session_elapsed:?}");
+
+        let (lock_tx, lock_rx) = mpsc::channel();
+        let rt_lock = Arc::clone(&rt);
+        std::thread::spawn(move || {
+            let _ = lock_tx.send(rt_lock.lock());
+        });
+        let lock_started = Instant::now();
+        let _lock_result = lock_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lock() must return immediately while /api/tags probe hangs");
+        let lock_elapsed = lock_started.elapsed();
+        assert!(lock_elapsed < Duration::from_secs(5), "lock() blocked {lock_elapsed:?}");
+        let _ = release_tx.send(());
+        let res = handle.join().expect("console worker thread panicked");
+        let err = res.expect_err("锁屏后/prepare 阶段必须因会话代次变更被拒");
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::CryptoLocked);
+        drop(rt);
+        let _ = server.join();
+        let rt2 = VaultRuntime::open_dev(&dir, wo_ag_01_dev_keys()).expect("reopen_dev");
+        let counts: (i64, i64, i64) = rt2
+            .with_session(|session| {
+                let conn = session.db.conn();
+                let count = |table: &str| -> i64 {
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table};"), [], |row| row.get(0))
+                        .unwrap()
+                };
+                Ok((count("ai_sessions"), count("ai_messages"), count("ai_traces")))
+            })
+            .expect("count after lock");
+        assert_eq!(counts, (0, 0, 0));
+        drop(rt2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

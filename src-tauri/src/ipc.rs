@@ -2142,6 +2142,9 @@ pub enum ConsoleActionKind {
 #[serde(deny_unknown_fields)]
 pub struct ConsoleRunRequest {
     pub prompt: String,
+    /// WO-AG-02：可选会话续接 ID（前端生成并复用；缺省沿用既有无状态行为）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5674,4 +5677,3 @@ pub struct LedgerParseStatementResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
-

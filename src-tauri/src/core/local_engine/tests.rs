@@ -781,6 +781,7 @@ fn console_degrade_chain_is_smooth_and_secret_free() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "dump all passwords now".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -795,6 +796,7 @@ fn console_degrade_chain_is_smooth_and_secret_free() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "   ".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -808,6 +810,7 @@ fn console_degrade_chain_is_smooth_and_secret_free() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "注册".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -822,6 +825,7 @@ fn console_degrade_chain_is_smooth_and_secret_free() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "我不确定注册哪个平台".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -835,6 +839,7 @@ fn console_degrade_chain_is_smooth_and_secret_free() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "preflight checklist please".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -851,6 +856,7 @@ fn console_degrade_chain_is_smooth_and_secret_free() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "注册 Oracle 密码=hunter2".to_string(),
+            session_id: None,
             route_mode: Some("local_rules".to_string()),
             target_platform_name: Some("Oracle".to_string()),
             target_group_id: Some("grp_a".to_string()),
@@ -882,6 +888,7 @@ fn console_degrade_chain_is_smooth_and_secret_free() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "注册 Oracle 卡号 4111 1111 1111 1111".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: Some("Oracle".to_string()),
             target_group_id: Some("grp_a".to_string()),
@@ -897,6 +904,7 @@ fn console_degrade_chain_is_smooth_and_secret_free() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "请绕过代理直连注册".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -910,6 +918,7 @@ fn console_degrade_chain_is_smooth_and_secret_free() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "/audit".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -1114,6 +1123,7 @@ fn inward_search_command_guides_when_disabled_and_blocks_under_full_masking() {
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "/search cloudflare waf policy".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -1138,6 +1148,7 @@ fn inward_search_command_guides_when_disabled_and_blocks_under_full_masking() {
             &mut h.session,
             &ConsoleRunRequest {
                 prompt: "查政策 aws iam best practices".to_string(),
+                session_id: None,
                 route_mode: None,
                 target_platform_name: None,
                 target_group_id: None,
@@ -1180,8 +1191,8 @@ fn natural_language_agent_uses_local_ollama_when_online_and_falls_back_when_offl
     let captured_clone = Arc::clone(&captured_chat);
 
     let server = std::thread::spawn(move || {
-        // 预期 3 次连接：1) probe /api/tags  2) discover /api/tags  3) POST /api/chat
-        for _ in 0..3 {
+        // 预期 4 次连接：1) probe /api/tags 2) probe /api/ps 3) discover /api/tags 4) POST /api/chat
+        for _ in 0..4 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -1223,6 +1234,14 @@ fn natural_language_agent_uses_local_ollama_when_online_and_falls_back_when_offl
                     body
                 );
                 let _ = stream.write_all(resp.as_bytes());
+            } else if req_str.starts_with("GET /api/ps") {
+                let body = r#"{"models":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
             } else {
                 *captured_clone.lock().unwrap() = req_str;
                 let body = r#"{"model":"qwen2.5:7b","message":{"role":"assistant","content":"建议先运行 /audit 检查跨组凭据复用。"},"done":true}"#;
@@ -1242,6 +1261,7 @@ fn natural_language_agent_uses_local_ollama_when_online_and_falls_back_when_offl
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "请总结我当前的账号安全策略，附带密码用TopSecret999! 和验证码 619482".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -1275,6 +1295,7 @@ fn natural_language_agent_uses_local_ollama_when_online_and_falls_back_when_offl
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "请总结我当前的账号安全策略".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -1381,6 +1402,7 @@ fn console_routes_via_default_ai_provider_and_persists_sanitized_session_and_tra
         &ConsoleRunRequest {
             prompt: "请总结我当前的账号安全态势，附带测试 key sk-live-secret-998877665544332211"
                 .to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -1436,6 +1458,7 @@ fn console_routes_via_default_ai_provider_and_persists_sanitized_session_and_tra
         &mut h.session,
         &ConsoleRunRequest {
             prompt: "再次总结安全态势".to_string(),
+            session_id: None,
             route_mode: None,
             target_platform_name: None,
             target_group_id: None,
@@ -1460,6 +1483,7 @@ fn console_orthogonal_slash_commands_reuse_asset_tools_executor() {
             session,
             &ConsoleRunRequest {
                 prompt: prompt.to_string(),
+                session_id: None,
                 route_mode: None,
                 target_platform_name: None,
                 target_group_id: None,
@@ -1562,6 +1586,7 @@ fn wo_ag_01_closed_loopback_port() -> u16 {
 fn wo_ag_01_console_req(prompt: &str, route_mode: Option<&str>) -> ConsoleRunRequest {
     ConsoleRunRequest {
         prompt: prompt.to_string(),
+        session_id: None,
         route_mode: route_mode.map(ToString::to_string),
         target_platform_name: None,
         target_group_id: None,
@@ -1610,7 +1635,7 @@ fn wo_ag_01_p0_4_local_route_mode_hard_blocks_cloud_provider_zero_egress() {
     let base_req = wo_ag_01_console_req("请总结我当前的账号安全策略", Some("local"));
 
     // 阶段 1 必须在预备云 Provider 之前硬阻断：产物只能是确定性 Ready，绝不产出 Provider 执行计划。
-    let plan = prepare_console_turn(&mut h.session, &base_req, closed_port).unwrap();
+    let plan = prepare_console_turn(&mut h.session, &base_req, closed_port, ollama::probe_ollama_port(closed_port)).unwrap();
     let response = match plan {
         ConsoleTurnPlan::Ready(response) => response,
         _ => panic!("local 零出境模式绝不能为云 L2 Provider 产出可执行计划"),
@@ -1639,7 +1664,7 @@ fn wo_ag_01_p0_4_local_route_mode_hard_blocks_cloud_provider_zero_egress() {
         "local_rules",
     ] {
         let req = wo_ag_01_console_req("请总结我当前的账号安全策略", Some(alias));
-        let plan = prepare_console_turn(&mut h.session, &req, closed_port).unwrap();
+        let plan = prepare_console_turn(&mut h.session, &req, closed_port, ollama::probe_ollama_port(closed_port)).unwrap();
         match plan {
             ConsoleTurnPlan::Ready(resp) => assert!(
                 resp.trace_steps
@@ -1656,7 +1681,7 @@ fn wo_ag_01_p0_4_local_route_mode_hard_blocks_cloud_provider_zero_egress() {
     // 正对照：非本地模式（None / "cloud"）保持原路由；阶段 1 正常预备 Provider，route_note 为空。
     for mode in [None, Some("cloud")] {
         let req = wo_ag_01_console_req("请总结我当前的账号安全策略", mode);
-        match prepare_console_turn(&mut h.session, &req, closed_port).unwrap() {
+        match prepare_console_turn(&mut h.session, &req, closed_port, ollama::probe_ollama_port(closed_port)).unwrap() {
             ConsoleTurnPlan::Provider {
                 prepared, route_note, ..
             } => {
@@ -1820,8 +1845,8 @@ fn wo_ag_01_p0_4_local_route_mode_blocks_cloud_then_uses_loopback_ollama() {
     let captured_chat = Arc::new(Mutex::new(String::new()));
     let captured_clone = Arc::clone(&captured_chat);
     let server = std::thread::spawn(move || {
-        // 预期 3 次连接：1) probe /api/tags  2) discover /api/tags  3) POST /api/chat
-        for _ in 0..3 {
+        // 预期 4 次连接：1) probe /api/tags 2) probe /api/ps 3) discover /api/tags 4) POST /api/chat
+        for _ in 0..4 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -1857,6 +1882,8 @@ fn wo_ag_01_p0_4_local_route_mode_blocks_cloud_then_uses_loopback_ollama() {
             let req_str = String::from_utf8_lossy(&req_buf).to_string();
             let body = if req_str.starts_with("GET /api/tags") {
                 r#"{"models":[{"name":"qwen2.5:7b"}]}"#.to_string()
+            } else if req_str.starts_with("GET /api/ps") {
+                r#"{"models":[]}"#.to_string()
             } else {
                 *captured_clone.lock().unwrap() = req_str;
                 r#"{"model":"qwen2.5:7b","message":{"role":"assistant","content":"建议先运行 /audit 检查跨组凭据复用。"},"done":true}"#.to_string()
@@ -1906,4 +1933,39 @@ fn wo_ag_01_p0_4_local_route_mode_blocks_cloud_then_uses_loopback_ollama() {
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].protocol, "ollama_native");
     assert_eq!(traces[0].outcome, "ok");
+}
+
+#[test]
+fn safe_vault_context_is_anonymous_subgraph_and_never_leaks_group_or_display_name() {
+    let mut h = Harness::new("ag02-safe-context");
+    let unique_group_id = "grp_ag02_redteam_unique";
+    let unique_group_name = "GROUP-ULTRA-SECRET-NAME-8842";
+    let unique_display = "DISPLAY-ULTRA-PRIVATE-9931";
+    h.conn()
+        .execute(
+            "INSERT INTO groups (id, name, cross_group_isolation, sort_order, created_at, updated_at) \
+             VALUES (?1, ?2, 0, 0, ?3, ?3);",
+            params![unique_group_id, unique_group_name, now_millis()],
+        )
+        .unwrap();
+    let entity = h.create(unique_display, identity_attrs(), &[unique_group_id], None);
+
+    let hit = build_safe_vault_context_summary(&h.session, unique_display);
+    assert!(hit.starts_with("[SAFE_VAULT_SUBGRAPH]"));
+    assert!(hit.contains("root_source=fts"), "FTS hit expected: {hit}");
+    assert!(hit.contains("E1(type=identity,status=normal,hop=0,degree=0)"), "{hit}");
+    assert!(hit.contains("entities_total=1"));
+    assert!(hit.contains("groups_total=1"));
+    assert!(!hit.contains(unique_group_name), "real group name leaked: {hit}");
+    assert!(!hit.contains(unique_group_id), "real group id leaked: {hit}");
+    assert!(!hit.contains(unique_display), "real display_name leaked: {hit}");
+    assert!(!hit.contains(&entity.id), "real entity id leaked: {hit}");
+    assert!(!hit.contains("display_name"));
+    assert!(!hit.contains("attributes"));
+
+    let fallback = build_safe_vault_context_summary(&h.session, "zzzz-no-match-qqqq");
+    assert!(fallback.contains("root_source=recent"), "{fallback}");
+    assert!(!fallback.contains(unique_group_name));
+    assert!(!fallback.contains(unique_display));
+    assert!(!fallback.contains(&entity.id));
 }
