@@ -845,6 +845,250 @@ fn env_bindings_summary_scoped_filters_profile_before_limit() {
     assert!(!unscoped.to_string().contains("Work Binding"));
 }
 
+#[test]
+fn wo_ag_03_nhi_drift_scoped_hides_foreign_profile_and_never_leaks_plaintext() {
+    let t = TempScopedDb::new("nhi_drift");
+    let now = 1_760_000_000_000i64;
+    let sentinel = "SuperSecretPwd!2026-nhi-must-not-leak";
+    t.db.conn()
+        .execute(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, profile_id, created_at, updated_at) \
+             VALUES ('ent_nhi_work', 'platform_account', 'Work Deploy', 'normal', '{}', 'prf_work', ?1, ?1), \
+                    ('ent_nhi_personal', 'platform_account', 'Personal SecretBank', 'normal', ?2, 'prf_personal', ?1, ?1);",
+            params![now, json!({"secret": sentinel}).to_string()],
+        )
+        .expect("seed NHI entities");
+    t.db.conn()
+        .execute(
+            "INSERT INTO machine_identities \
+             (id, owner_entity_id, display_name, issuer, credential_kind, declared_scopes_json, observed_scopes_json, status, expires_at, last_observed_at, created_at, updated_at) \
+             VALUES \
+             ('nhi_work_key', 'ent_nhi_work', 'Work Deploy Key', 'Example CI', 'api_key', '[\"read\",\"write\"]', '[\"read\"]', 'active', ?1, ?3, ?3, ?3), \
+             ('nhi_personal_key', 'ent_nhi_personal', 'Personal Private Key', 'Example CI', 'api_key', '[\"admin\"]', '[\"admin\"]', 'active', ?2, ?3, ?3, ?3);",
+            params![now + 7 * 86_400_000i64, now - 86_400_000i64, now],
+        )
+        .expect("seed machine identities");
+    // Extra foreign identity under the same profile name shape must remain private too.
+    t.db.conn()
+        .execute(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, profile_id, created_at, updated_at) \
+             VALUES ('ent_nhi_work_other', 'platform_account', 'Work Other', 'normal', '{}', 'prf_other', ?1, ?1);",
+            params![now],
+        )
+        .expect("seed other profile");
+    t.db.conn()
+        .execute(
+            "INSERT INTO machine_identities \
+             (id, owner_entity_id, display_name, issuer, credential_kind, declared_scopes_json, observed_scopes_json, status, expires_at, last_observed_at, created_at, updated_at) \
+             VALUES ('nhi_other_key', 'ent_nhi_work_other', 'Other Profile Key', 'Example CI', 'api_key', '[\"admin\"]', '[\"admin\"]', 'expiring', ?1, ?2, ?2, ?2);",
+            params![now + 2 * 86_400_000i64, now],
+        )
+        .expect("seed other machine identity");
+
+    let boundary = McpSessionBoundary {
+        bound_profile_id: Some("prf_work".to_string()),
+        bound_project_scope: None,
+    };
+    let out = vault_query_scoped(
+        &t.db,
+        &json!({ "mode": "nhi_drift" }),
+        &[],
+        now + 100,
+        Some(&boundary),
+    )
+    .expect("scoped nhi_drift");
+    let text = out.to_string();
+    assert_eq!(out["mode"], "nhi_drift");
+    assert_eq!(out["zero_plaintext"], true);
+    assert_eq!(out["expiring_soon_days"], 14);
+    assert_eq!(out["checked_count"], 1, "out={out}");
+    assert_eq!(out["identities"].as_array().map(Vec::len), Some(1));
+    assert_eq!(out["identities"][0]["id"], "nhi_work_key");
+    assert_eq!(out["expiring_soon_count"], 1, "out={out}");
+    assert!(text.contains("Work Deploy Key"), "out={out}");
+    assert!(!text.contains("Personal"), "foreign entity leaked: {out}");
+    assert!(!text.contains("nhi_personal_key"), "foreign identity leaked: {out}");
+    assert!(!text.contains("nhi_other_key"), "other profile identity leaked: {out}");
+    assert!(!text.contains("Other Profile Key"), "other profile identity leaked: {out}");
+    assert!(!text.contains(sentinel), "plaintext sentinel leaked: {out}");
+    assert!(!text.contains("av://"), "pointer details should not be projected: {out}");
+
+    let unscoped = vault_query(&t.db, &json!({ "mode": "nhi_drift" }), &[], now + 100)
+        .expect("unscoped nhi_drift");
+    assert_eq!(unscoped["checked_count"], 3, "unscoped={unscoped}");
+}
+
+#[test]
+fn wo_ag_03_rotation_playbook_is_zero_plaintext_and_requires_entity() {
+    let t = TempScopedDb::new("rotation_playbook");
+    let now = 1_760_000_000_000i64;
+    t.db.conn()
+        .execute(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, profile_id, created_at, updated_at) \
+             VALUES ('ent_nhi_work', 'platform_account', 'Work Deploy', 'normal', '{}', 'prf_work', ?1, ?1);",
+            params![now],
+        )
+        .expect("seed entity");
+    t.db.conn()
+        .execute(
+            "INSERT INTO machine_identities \
+             (id, owner_entity_id, display_name, issuer, credential_kind, declared_scopes_json, observed_scopes_json, status, expires_at, last_observed_at, created_at, updated_at) \
+             VALUES ('nhi_work_key', 'ent_nhi_work', 'Work Deploy Key', 'Example CI', 'api_key', '[\"read\",\"write\"]', '[\"read\"]', 'active', ?1, ?2, ?2, ?2);",
+            params![now + 7 * 86_400_000i64, now],
+        )
+        .expect("seed machine identity");
+    let out = vault_compile(
+        &t.db,
+        &json!({ "target": "rotation_playbook", "entity_id": "ent_nhi_work" }),
+    )
+    .expect("rotation playbook");
+    assert_eq!(out["target"], "rotation_playbook");
+    assert_eq!(out["zero_plaintext"], true);
+    let snippet = out["snippet"].as_str().expect("string snippet");
+    let playbook: Value = serde_json::from_str(snippet).expect("playbook JSON");
+    assert_eq!(playbook["identity_id"], "nhi_work_key");
+    assert_eq!(playbook["auto_rotate"], false);
+    assert_eq!(playbook["plaintext_included"], false);
+    assert_eq!(playbook["double_phase_overlap_required"], true);
+    assert_eq!(playbook["steps"].as_array().map(Vec::len), Some(4));
+    assert!(snippet.contains("双阶段重叠"), "missing overlap guidance: {snippet}");
+    assert!(!snippet.contains("SuperSecretPwd!2026"));
+
+    let err = vault_compile(&t.db, &json!({ "target": "rotation_playbook" }))
+        .expect_err("entity_id required");
+    assert!(err.message.contains("entity_id"), "err={}", err.message);
+}
+
+#[test]
+fn wo_ag_03_nhi_modes_append_audit_chain_events_for_all_three_profiles() {
+    let tr = TempRuntime::new("nhi_audit");
+    let ts = now_ms();
+    let entity_id = "ent_ag03_audit_work";
+    tr.runtime
+        .with_session(|session| {
+            session
+                .db
+                .conn()
+                .execute(
+                    "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, profile_id, created_at, updated_at) \
+                     VALUES (?1, 'platform_account', 'Audit Work', 'normal', '{}', 'prf_work', ?2, ?2);",
+                    params![entity_id, ts],
+                )
+                .map_err(|e| IpcError::storage(e.to_string()))?;
+            session
+                .db
+                .conn()
+                .execute(
+                    "INSERT INTO machine_identities \
+                     (id, owner_entity_id, display_name, issuer, credential_kind, declared_scopes_json, observed_scopes_json, status, expires_at, last_observed_at, created_at, updated_at) \
+                     VALUES ('nhi_ag03_audit_key', ?1, 'Audit Deploy Key', 'Example CI', 'api_key', '[\"read\"]', '[\"read\"]', 'active', ?2, ?3, ?3, ?3);",
+                    params![entity_id, ts + 7 * 86_400_000i64, ts],
+                )
+                .map_err(|e| IpcError::storage(e.to_string()))?;
+            Ok(())
+        })
+        .expect("seed audit fixture");
+    let provider = VaultRuntimeMcpProvider::new(&tr.runtime);
+    for (idx, profile) in [
+        McpClientProfile::ReadonlyAudit,
+        McpClientProfile::DevBlindExec,
+        McpClientProfile::AdminCurator,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let client_id = format!("wo-ag03-audit-{idx}");
+        let mgr = McpHostManager::new();
+        mgr.set_enabled(true, ts);
+        let (_, token) = mgr
+            .add_whitelisted_client_with_profile(&client_id, "WO Audit", profile, ts)
+            .unwrap();
+        mgr.bind_client_session_boundary(&client_id, Some("prf_work".to_string()), None)
+            .unwrap();
+        let mut session = None;
+        let init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "client_id": client_id.clone(),
+                    "handshake_token": token.as_str()
+                }
+            })
+            .to_string(),
+            ts,
+        );
+        assert!(init.get("error").is_none(), "init={init}");
+        let query = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "vault.query", "arguments": { "mode": "nhi_drift" } }
+            })
+            .to_string(),
+            ts + 1,
+        );
+        assert!(query.get("error").is_none(), "query={query}");
+        assert_eq!(
+            query["result"]["content"][0]["json"]["zero_plaintext"],
+            true,
+            "query={query}"
+        );
+        let compile = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "vault.compile",
+                    "arguments": { "target": "rotation_playbook", "entity_id": entity_id }
+                }
+            })
+            .to_string(),
+            ts + 2,
+        );
+        assert!(compile.get("error").is_none(), "compile={compile}");
+        let (query_audits, compile_audits) = tr
+            .runtime
+            .with_session(|session| {
+                let query_count = session
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM audit_chain_events WHERE action_kind = ?1 AND actor = ?2;",
+                        params!["mcp_nhi_drift_read", &client_id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|e| IpcError::storage(e.to_string()))?;
+                let compile_count = session
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM audit_chain_events WHERE action_kind = ?1 AND actor = ?2;",
+                        params!["mcp_rotation_playbook_read", &client_id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|e| IpcError::storage(e.to_string()))?;
+                Ok((query_count, compile_count))
+            })
+            .unwrap();
+        assert_eq!(query_audits, 1, "profile={profile:?} query audits");
+        assert_eq!(compile_audits, 1, "profile={profile:?} compile audits");
+    }
+}
+
 fn find_catalog_tool<'a>(tools: &'a [Value], name: &str) -> &'a Value {
     tools
         .iter()

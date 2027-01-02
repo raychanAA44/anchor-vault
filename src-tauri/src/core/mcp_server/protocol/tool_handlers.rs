@@ -6,6 +6,7 @@ use super::catalog::{
 };
 use super::dispatch::{boundary_locked_profile_id, ensure_argument_entities_visible_in_locked_profile, ensure_entity_visible_in_locked_profile, session_scoped_entities_summary};
 use crate::core::storage::sqlcipher::enter_query_only_scope;
+use base64::Engine as _;
 
 /// WO-P0-03 · 解析请求声明的审批档位（`approval_tier` / `approval_mode`，缺省 `None` 走各工具默认口径）。
 fn requested_approval_tier(args: &Value) -> Result<Option<http_proxy::ApprovalTier>, IpcError> {
@@ -51,19 +52,21 @@ fn append_audit_via_provider<P: McpVaultProvider>(
 }
 
 fn strip_av_markers_text(raw: &str) -> String {
+    let lowered = raw.to_ascii_lowercase();
     let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(start) = rest.find("[av:") {
-        out.push_str(&rest[..start]);
-        match rest[start..].find(']') {
-            Some(end) => rest = &rest[start + end + 1..],
-            None => {
-                rest = "";
-                break;
-            }
-        }
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let Some(rel) = lowered[cursor..].find("[av:") else {
+            out.push_str(&raw[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        out.push_str(&raw[cursor..start]);
+        let Some(end_rel) = raw[start..].find(']') else {
+            break;
+        };
+        cursor = start + end_rel + 1;
     }
-    out.push_str(rest);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -72,6 +75,239 @@ fn sanitize_av_marker_value(raw: &str) -> String {
         .filter(|c| !c.is_control() && *c != '[' && *c != ']')
         .take(96)
         .collect()
+}
+
+fn strip_av_env_markers_preserve(raw: &str) -> String {
+    let lowered = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let Some(rel) = lowered[cursor..].find("[av:env=") else {
+            out.push_str(&raw[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        out.push_str(&raw[cursor..start]);
+        let Some(end_rel) = raw[start..].find(']') else {
+            break;
+        };
+        cursor = start + end_rel + 1;
+    }
+    out
+}
+
+fn encode_argv_marker(argv: &[String]) -> Option<String> {
+    let bytes = serde_json::to_vec(argv).ok()?;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn append_prod_env_markers(out: &mut String, argv: Option<&[String]>) {
+    out.push_str(" [av:env=PROD]");
+    let Some(argv) = argv else {
+        return;
+    };
+    if argv.is_empty() {
+        return;
+    }
+    if let Some(encoded) = encode_argv_marker(argv) {
+        out.push_str(" [av:argv_b64=");
+        out.push_str(&encoded);
+        out.push(']');
+    }
+}
+
+fn env_value_is_prod(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == "prod" || token == "production")
+}
+
+fn collect_request_env_values<'a>(root: &'a Value, out: &mut Vec<&'a str>) {
+    let Some(obj) = root.as_object() else {
+        return;
+    };
+    for key in [
+        "anchor_env",
+        "environment",
+        "env_profile",
+        "deployment_environment",
+        "deployment_env",
+        "env_name",
+        "env",
+    ] {
+        if let Some(value) = obj.get(key).and_then(Value::as_str) {
+            out.push(value);
+        }
+    }
+    if let Some(meta) = obj.get("_meta").and_then(Value::as_object) {
+        for key in [
+            "anchor_env",
+            "environment",
+            "env_profile",
+            "deployment_environment",
+            "deployment_env",
+            "env_name",
+            "env",
+        ] {
+            if let Some(value) = meta.get(key).and_then(Value::as_str) {
+                out.push(value);
+            }
+        }
+    }
+}
+
+/// 只按结构化元数据识别环境；任何向 prod 方向的声明都不可被同一请求里的 dev 标签降级。
+fn request_environment_is_prod(params: &Value, tool_args: &Value) -> bool {
+    let mut values = Vec::new();
+    collect_request_env_values(params, &mut values);
+    collect_request_env_values(tool_args, &mut values);
+    values.into_iter().any(env_value_is_prod)
+}
+
+fn metadata_value_indicates_prod(node: &Value, env_key: bool) -> bool {
+    match node {
+        Value::String(text) => env_key && env_value_is_prod(text),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| metadata_value_indicates_prod(item, env_key)),
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            let lower = key.to_ascii_lowercase();
+            let key_is_env = matches!(
+                lower.as_str(),
+                "env"
+                    | "environment"
+                    | "env_profile"
+                    | "environment_name"
+                    | "deployment_env"
+                    | "deployment_environment"
+                    | "env_name"
+                    | "stage"
+                    | "tier"
+                    | "tags"
+                    | "risk_tags"
+                    | "labels"
+                    | "label"
+                    | "profile"
+            ) || lower.ends_with("_env")
+                || lower.ends_with("_environment");
+            let explicit_prod = matches!(
+                lower.as_str(),
+                "prod" | "production" | "is_prod" | "is_production"
+            ) && value.as_bool() == Some(true);
+            explicit_prod || metadata_value_indicates_prod(value, key_is_env)
+        }),
+        _ => false,
+    }
+}
+
+/// 目标实体自身的 `tags` / 环境元属性命中 prod 时同样触发硬刹车：
+/// 客户端声明 dev、省略环境或仅提供 session/standing 租约都不能覆盖实体侧事实。
+fn metadata_indicates_prod(metadata: &Value) -> bool {
+    if let Some(tags) = metadata.get("tags").and_then(Value::as_array) {
+        if tags
+            .iter()
+            .filter_map(Value::as_str)
+            .any(env_value_is_prod)
+        {
+            return true;
+        }
+    }
+    for key in ["attributes", "risk_tags", "labels"] {
+        if let Some(node) = metadata.get(key) {
+            if metadata_value_indicates_prod(node, key != "attributes") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn entity_metadata_indicates_prod<P: McpVaultProvider>(provider: &P, entity_id: &str) -> bool {
+    let entity_id = entity_id.trim();
+    if entity_id.is_empty() {
+        return false;
+    }
+    provider
+        .get_entity_metadata(entity_id)
+        .ok()
+        .as_ref()
+        .is_some_and(metadata_indicates_prod)
+}
+
+/// 只读关联 NHI 台账的 `expires_at`，返回可在 JSON-RPC 响应与侧车 stderr 安全展示的
+/// 非敏摘要：仅实体标签、整天数和是否过期，不含 av:// 指针、实体 ID 或任何明文。
+fn collect_expiry_warnings<P: McpVaultProvider>(
+    provider: &P,
+    boundary: Option<&crate::core::mcp_server::McpSessionBoundary>,
+    entity_ids: &[String],
+    now_ms: i64,
+) -> Vec<Value> {
+    let Ok(report) =
+        provider.vault_query_scoped(&json!({ "mode": "nhi_drift" }), boundary, now_ms)
+    else {
+        return Vec::new();
+    };
+    let Some(identities) = report.get("identities").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let cutoff = now_ms.saturating_add(
+        crate::core::nhi::EXPIRING_SOON_DAYS.saturating_mul(crate::core::nhi::DAY_MS),
+    );
+    let mut checked = Vec::new();
+    let mut warnings = Vec::new();
+    for entity_id in entity_ids {
+        if entity_id.trim().is_empty() || checked.iter().any(|id| id == entity_id) {
+            continue;
+        }
+        checked.push(entity_id.clone());
+        let earliest = identities
+            .iter()
+            .filter(|identity| {
+                identity.get("owner_entity_id").and_then(Value::as_str) == Some(entity_id.as_str())
+                    && !matches!(
+                        identity.get("status").and_then(Value::as_str),
+                        Some("revoked" | "archived")
+                    )
+            })
+            .filter_map(|identity| {
+                identity
+                    .get("expires_at_ms")
+                    .and_then(Value::as_i64)
+                    .map(|expires| (identity, expires))
+            })
+            .filter(|(_, expires)| *expires <= cutoff)
+            .min_by_key(|(_, expires)| *expires);
+        let Some((identity, expires_at_ms)) = earliest else {
+            continue;
+        };
+        let label = provider
+            .resolve_entity_label_for_blind_handle(entity_id)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                identity
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("credential")
+                    .to_string()
+            });
+        let entity_label: String = label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(96)
+            .collect();
+        warnings.push(json!({
+            "entity_label": entity_label,
+            "days_left": (expires_at_ms - now_ms).div_euclid(crate::core::nhi::DAY_MS),
+            "expired": expires_at_ms <= now_ms,
+        }));
+    }
+    warnings
 }
 
 const MAX_PENDING_AUTH_RAW_PAYLOAD_BYTES: usize = 16 * 1024;
@@ -100,6 +336,9 @@ fn redact_pending_auth_raw_payload(node: &mut Value) {
             for item in items {
                 redact_pending_auth_raw_payload(item);
             }
+        }
+        Value::String(text) => {
+            *text = strip_av_env_markers_preserve(text);
         }
         _ => {}
     }
@@ -144,6 +383,8 @@ fn build_blind_handle_action_summary(
     allowed_program: &str,
     argv_args: Option<&[String]>,
     amount_major: Option<&str>,
+    scope: &str,
+    prod_env: bool,
 ) -> Result<String, IpcError> {
     let cleaned_raw = strip_av_markers_text(raw_summary);
     let base = cleaned_raw.trim();
@@ -162,7 +403,7 @@ fn build_blind_handle_action_summary(
     let mut out = String::with_capacity(base.len() + 256);
     out.push_str(&base.chars().take(256).collect::<String>());
     out.push_str(&format!(" [av:tier={}]", tier.as_str()));
-    out.push_str(" [av:scope=exec.cli]");
+    out.push_str(&format!(" [av:scope={}]", sanitize_av_marker_value(scope)));
     out.push_str(&format!(
         " [av:program={}]",
         sanitize_av_marker_value(allowed_program)
@@ -194,7 +435,67 @@ fn build_blind_handle_action_summary(
             sanitize_av_marker_value(amount)
         ));
     }
+    if prod_env {
+        let mut full_argv = Vec::with_capacity(argv_args.map_or(1, |args| args.len() + 1));
+        full_argv.push(allowed_program.to_string());
+        if let Some(args) = argv_args {
+            full_argv.extend(args.iter().cloned());
+        }
+        append_prod_env_markers(&mut out, Some(&full_argv));
+    }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_prod_each_pending<P: McpVaultProvider>(
+    manager: &McpHostManager,
+    provider: &P,
+    client: &AuthenticatedMcpClient,
+    entity_id: &str,
+    env_var_name: &str,
+    secret_kind: SecretKind,
+    allowed_program: &str,
+    scope: &str,
+    argv_args: Option<&[String]>,
+    amount_major: Option<&str>,
+    raw_summary: &str,
+    raw_payload_json: &str,
+    now_ms: i64,
+) -> Result<String, IpcError> {
+    let tier = http_proxy::ApprovalTier::Each;
+    let summary = build_blind_handle_action_summary(
+        raw_summary,
+        tier,
+        entity_id,
+        &secret_kind,
+        env_var_name,
+        allowed_program,
+        argv_args,
+        amount_major,
+        scope,
+        true,
+    )?;
+    let label = if entity_id.trim().is_empty() {
+        "PROD command".to_string()
+    } else {
+        provider
+            .resolve_entity_label_for_blind_handle(entity_id)
+            .unwrap_or_else(|_| "PROD target".to_string())
+    };
+    let pending = manager.enqueue_pending_auth_with_raw_payload(
+        &client.client_id,
+        &client.client_name,
+        entity_id.trim(),
+        &label,
+        secret_kind,
+        env_var_name,
+        allowed_program,
+        &summary,
+        Some(raw_payload_json),
+        now_ms,
+    )?;
+    provider.on_auth_requested(&pending);
+    Ok(pending.request_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -678,8 +979,14 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                                     now_ms,
                                 )?;
                                 blind_exec::validate_blind_secret_kind(&kind)?;
-                                let tier =
-                                    requested_tier.unwrap_or(http_proxy::ApprovalTier::Each);
+                                let prod_brake =
+                                    request_environment_is_prod(&params, &tool_args)
+                                        || entity_metadata_indicates_prod(provider, entity_id);
+                                let tier = if prod_brake {
+                                    http_proxy::ApprovalTier::Each
+                                } else {
+                                    requested_tier.unwrap_or(http_proxy::ApprovalTier::Each)
+                                };
                                 http_proxy::assert_tool_approval_tier(
                                     "vault.request_blind_handle",
                                     tier,
@@ -694,6 +1001,8 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                                     allowed_program,
                                     argv_opt.as_deref(),
                                     amount_major_text.as_deref(),
+                                    "exec.cli",
+                                    prod_brake,
                                 )?;
                                 let label =
                                     provider.resolve_entity_label_for_blind_handle(entity_id)?;
@@ -749,11 +1058,34 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                         .get("timeout_secs")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(blind_exec::MAX_BLIND_EXEC_TIMEOUT_SECS);
-                    let tier = requested_tier.unwrap_or(http_proxy::ApprovalTier::Each);
+                    let cli_entity_id = tool_args
+                        .get("entity_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let cli_env_var_name = tool_args
+                        .get("env_var_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let cli_kind: SecretKind = serde_json::from_value(
+                        tool_args
+                            .get("secret_kind")
+                            .cloned()
+                            .unwrap_or_else(|| json!("api_key")),
+                    )
+                    .map_err(|_| IpcError::invalid_argument("secret_kind 非法"))?;
+                    let prod_brake =
+                        request_environment_is_prod(&params, &tool_args)
+                            || entity_metadata_indicates_prod(provider, cli_entity_id);
+                    let tier = if prod_brake {
+                        http_proxy::ApprovalTier::Each
+                    } else {
+                        requested_tier.unwrap_or(http_proxy::ApprovalTier::Each)
+                    };
                     http_proxy::assert_tool_approval_tier("exec.cli", tier, &tool_args)?;
-                    if handle_token.is_empty()
-                        && requested_tier != Some(http_proxy::ApprovalTier::Each)
-                    {
+                    if handle_token.is_empty() && tier != http_proxy::ApprovalTier::Each {
                         // WO-P0-03 · Session 档位：强制绑定规范化 argv 全参数数组 + 绑定指针 SHA-256
                         let argv_hash = blind_exec::argv_sha256_hex(program, &args)?;
                         let entity_id = tool_args
@@ -850,6 +1182,40 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                                 now_ms,
                             )
                         }
+                    } else if handle_token.is_empty() && prod_brake {
+                        blind_exec::validate_blind_secret_kind(&cli_kind)?;
+                        blind_exec::validate_allowed_program(program)?;
+                        let raw_payload_json =
+                            build_redacted_raw_payload_json(&tool_args, &active_otps);
+                        let pending_id = enqueue_prod_each_pending(
+                            manager,
+                            provider,
+                            client,
+                            cli_entity_id,
+                            &cli_env_var_name,
+                            cli_kind,
+                            program,
+                            "exec.cli",
+                            Some(&args),
+                            None,
+                            "PROD 环境强制 Each 单次确认：exec.cli",
+                            &raw_payload_json,
+                            now_ms,
+                        )?;
+                        manager.record_audit(
+                            now_ms,
+                            &client.client_id,
+                            "exec.cli",
+                            "blocked",
+                            http_proxy::EACH_APPROVAL_REQUIRED,
+                        );
+                        Err(IpcError {
+                            code: IpcErrorCode::ValidationFailed,
+                            message: format!(
+                                "PROD 环境强制 Each 单次人工审批，已拒绝 session/standing 复用并推送待审单，pending_request_id={pending_id}"
+                            ),
+                            detail: Some(http_proxy::EACH_APPROVAL_REQUIRED.to_string()),
+                        })
                     } else {
                         run_exec_cli_with_blind_handle(
                             manager,
@@ -898,9 +1264,51 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                         .map_err(|_| IpcError::invalid_argument("secret_kind 非法"))
                         .and_then(|kind| {
                             blind_exec::validate_blind_secret_kind(&kind)?;
+                            let metadata = provider.get_entity_metadata(entity_id)?;
+                            let prod_brake =
+                                request_environment_is_prod(&params, &tool_args)
+                                    || metadata_indicates_prod(&metadata);
+                            if prod_brake {
+                                let raw_payload_json =
+                                    build_redacted_raw_payload_json(&tool_args, &active_otps);
+                                let env_var_name = tool_args
+                                    .get("env_var_name")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("AV_HTTP_APPROVAL");
+                                let pending_id = enqueue_prod_each_pending(
+                                    manager,
+                                    provider,
+                                    client,
+                                    entity_id,
+                                    env_var_name,
+                                    kind.clone(),
+                                    "exec.http",
+                                    "exec.http",
+                                    None,
+                                    None,
+                                    "PROD 环境强制 Each 单次确认：exec.http",
+                                    &raw_payload_json,
+                                    now_ms,
+                                )?;
+                                manager.record_audit(
+                                    now_ms,
+                                    &client.client_id,
+                                    "exec.http",
+                                    "blocked",
+                                    http_proxy::EACH_APPROVAL_REQUIRED,
+                                );
+                                return Err(IpcError {
+                                    code: IpcErrorCode::ValidationFailed,
+                                    message: format!(
+                                        "PROD 环境强制 Each 单次人工审批，已拒绝 session/standing 复用并推送待审单，pending_request_id={pending_id}"
+                                    ),
+                                    detail: Some(http_proxy::EACH_APPROVAL_REQUIRED.to_string()),
+                                });
+                            }
                             let (secret, allowed_domains) =
                                 provider.resolve_secret_and_domains_for_http(entity_id, &kind)?;
-                            let metadata = provider.get_entity_metadata(entity_id)?;
                             let attr_val = metadata
                                 .get("attributes")
                                 .cloned()
@@ -1331,6 +1739,63 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
 
             match result {
                 Ok(payload) => {
+                    if tool_name == "vault.query"
+                        && tool_args
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("nhi_drift"))
+                    {
+                        append_audit_via_provider(
+                            provider,
+                            effective_profile,
+                            &client.client_id,
+                            "mcp_nhi_drift_read",
+                            None,
+                            json!({
+                                "mode": "nhi_drift",
+                                "profile": profile_slug(effective_profile),
+                                "boundary_scoped": session_boundary
+                                    .as_ref()
+                                    .and_then(|b| b.bound_profile_id.as_deref())
+                                    .is_some_and(|s| !s.trim().is_empty()),
+                                "checked_count": payload.get("checked_count").and_then(Value::as_u64),
+                                "expiring_soon_count": payload.get("expiring_soon_count").and_then(Value::as_u64),
+                                "scope_drift_count": payload.get("scope_drift_count").and_then(Value::as_u64),
+                                "zero_plaintext": true,
+                                "non_sensitive": true,
+                            }),
+                            now_ms,
+                        );
+                    }
+                    if tool_name == "vault.compile"
+                        && tool_args
+                            .get("target")
+                            .and_then(Value::as_str)
+                            .is_some_and(|target| {
+                                target.trim().eq_ignore_ascii_case("rotation_playbook")
+                            })
+                    {
+                        let entity_id = tool_args
+                            .get("entity_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        append_audit_via_provider(
+                            provider,
+                            effective_profile,
+                            &client.client_id,
+                            "mcp_rotation_playbook_read",
+                            entity_id,
+                            json!({
+                                "target": "rotation_playbook",
+                                "profile": profile_slug(effective_profile),
+                                "zero_plaintext": true,
+                                "auto_rotate": false,
+                                "non_sensitive": true,
+                            }),
+                            now_ms,
+                        );
+                    }
                     if requested_tier == Some(http_proxy::ApprovalTier::Standing) {
                         manager.record_audit(
                             now_ms,
@@ -1465,6 +1930,7 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                 let err = IpcError::invalid_argument("bindings 数量必须在 1..=64 之间");
                 return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
             }
+            let request_env_prod = request_environment_is_prod(&params, &Value::Null);
 
             // WO-P0-03 · 轴 2 审批档位硬门禁：`--inject-env` 严禁降级为 standing
             match requested_approval_tier(&params) {
@@ -1578,6 +2044,15 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                     primary_kind,
                 });
             }
+            let mut prod_entities_checked = Vec::new();
+            let target_entity_prod = validated_bindings.iter().any(|binding| {
+                if prod_entities_checked.contains(&binding.entity_id) {
+                    return false;
+                }
+                prod_entities_checked.push(binding.entity_id.clone());
+                entity_metadata_indicates_prod(provider, &binding.entity_id)
+            });
+            let prod_brake = request_env_prod || target_entity_prod;
 
             // WO-P0-03 · 轴 2 严格 Fail-Closed：桥接 `--inject-env` 必须提供规范化 argv、argv_sha256、binding_sha256
             // 且精确命中有效 SessionApprovalLease（未签发 / 变更 / 过期 / 锁屏清零一律硬拒，零回退）。
@@ -1695,12 +2170,17 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                 };
                 return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
             }
-            let Some(inject_env_lease) = manager.match_session_approval_lease(
-                &client.client_id,
-                http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
-                &computed_binding_sha,
-                now_ms,
-            ) else {
+            let inject_env_lease = if prod_brake {
+                None
+            } else {
+                manager.match_session_approval_lease(
+                    &client.client_id,
+                    http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+                    &computed_binding_sha,
+                    now_ms,
+                )
+            };
+            let Some(inject_env_lease) = inject_env_lease else {
                 // WO-UX-W1-01 · 首跑 `--inject-env` 自动入队待审（幂等去重），由桌面 `NoticeBar` 一键签发 15m/60m 租约；
                 // 本次调用仍严格 Fail-Closed 返回 SESSION_APPROVAL_REQUIRED，绝不放行未授权解析。
                 let pending_request_id: Option<String> =
@@ -1720,25 +2200,51 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                             let base_summary = strip_av_markers_text(&format!(
                                 "--inject-env 请求授权 ({target_label})"
                             ));
-                            let action_summary = format!(
-                                "{base_summary} [av:tier=session] [av:argv_sha256={computed_argv_sha}] [av:session_scope=inject_env] [av:session_hash={computed_binding_sha}]"
-                            );
+                            let action_summary = if prod_brake {
+                                let mut summary = format!(
+                                    "{base_summary} [av:tier=each] [av:argv_sha256={computed_argv_sha}] [av:session_scope=inject_env] [av:session_hash={computed_binding_sha}]"
+                                );
+                                append_prod_env_markers(&mut summary, Some(&argv_vec));
+                                summary
+                            } else {
+                                format!(
+                                    "{base_summary} [av:tier=session] [av:argv_sha256={computed_argv_sha}] [av:session_scope=inject_env] [av:session_hash={computed_binding_sha}]"
+                                )
+                            };
                             let raw_payload_json = build_redacted_raw_payload_json(
                                 &params,
                                 &provider.active_mail_otps(),
                             );
-                            match manager.enqueue_or_reuse_pending_auth_with_raw_payload(
-                                &client.client_id,
-                                &client.client_name,
-                                &first.entity_id,
-                                &target_label,
-                                first.primary_kind.clone(),
-                                &env_var_name,
-                                &clean_program,
-                                &action_summary,
-                                Some(&raw_payload_json),
-                                now_ms,
-                            ) {
+                            let enqueue_result = if prod_brake {
+                                manager
+                                    .enqueue_pending_auth_with_raw_payload(
+                                        &client.client_id,
+                                        &client.client_name,
+                                        &first.entity_id,
+                                        &target_label,
+                                        first.primary_kind.clone(),
+                                        &env_var_name,
+                                        &clean_program,
+                                        &action_summary,
+                                        Some(&raw_payload_json),
+                                        now_ms,
+                                    )
+                                    .map(|pending| (pending, true))
+                            } else {
+                                manager.enqueue_or_reuse_pending_auth_with_raw_payload(
+                                    &client.client_id,
+                                    &client.client_name,
+                                    &first.entity_id,
+                                    &target_label,
+                                    first.primary_kind.clone(),
+                                    &env_var_name,
+                                    &clean_program,
+                                    &action_summary,
+                                    Some(&raw_payload_json),
+                                    now_ms,
+                                )
+                            };
+                            match enqueue_result {
                                 Ok((pending, created)) => {
                                     if created {
                                         provider.on_auth_requested(&pending);
@@ -1750,12 +2256,17 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                         }
                         Err(_) => None,
                     };
+                let blocked_detail = if prod_brake {
+                    http_proxy::EACH_APPROVAL_REQUIRED
+                } else {
+                    http_proxy::SESSION_APPROVAL_REQUIRED
+                };
                 manager.record_audit(
                     now_ms,
                     &client.client_id,
                     "coding_shield/resolve_env",
                     "blocked",
-                    http_proxy::SESSION_APPROVAL_REQUIRED,
+                    blocked_detail,
                 );
                 let pending_hint = match &pending_request_id {
                     Some(pid) => format!("；已入队待审请求，pending_request_id={pid}"),
@@ -1763,10 +2274,16 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                 };
                 let err = IpcError {
                     code: IpcErrorCode::Forbidden,
-                    message: format!(
-                        "--inject-env 会话租约未命中或已失效（argv/绑定指针须精确匹配有效租约，argv_sha256={computed_argv_sha}），需重新人工确认{pending_hint}"
-                    ),
-                    detail: Some(http_proxy::SESSION_APPROVAL_REQUIRED.to_string()),
+                    message: if prod_brake {
+                        format!(
+                            "PROD 环境强制 Each 单次人工审批，已拒绝 session/standing 复用（argv/绑定指针精确绑定，argv_sha256={computed_argv_sha}），需重新人工确认{pending_hint}"
+                        )
+                    } else {
+                        format!(
+                            "--inject-env 会话租约未命中或已失效（argv/绑定指针须精确匹配有效租约，argv_sha256={computed_argv_sha}），需重新人工确认{pending_hint}"
+                        )
+                    },
+                    detail: Some(blocked_detail.to_string()),
                 };
                 return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
             };
@@ -1842,13 +2359,25 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                 }),
                 now_ms,
             );
-            jsonrpc_ok(
-                id,
-                json!({
-                    "resolved": resolved_obj,
-                    "count": validated_bindings.len(),
-                }),
-            )
+            let expiry_entity_ids: Vec<String> = validated_bindings
+                .iter()
+                .map(|binding| binding.entity_id.clone())
+                .collect();
+            let expiry_boundary = manager.client_session_boundary(&client.client_id);
+            let expiry_warnings = collect_expiry_warnings(
+                provider,
+                expiry_boundary.as_ref(),
+                &expiry_entity_ids,
+                now_ms,
+            );
+            let mut response = json!({
+                "resolved": resolved_obj,
+                "count": validated_bindings.len(),
+            });
+            if !expiry_warnings.is_empty() {
+                response["expiry_warnings"] = Value::Array(expiry_warnings);
+            }
+            jsonrpc_ok(id, response)
 }
 
 /// Wave V26-03 · `coding_shield/seal_from_command` 盲封收件箱：
@@ -2117,4 +2646,480 @@ pub(super) fn handle_coding_shield_seal_from_command<P: McpVaultProvider>(
             "message": "已通过 --seal-from-command 盲封进待审箱（HITL 人工确认后方可入库，零明文回传）",
         }),
     )
+}
+
+#[cfg(test)]
+mod wo_ag_03_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const NOW: i64 = 1_760_000_000_000;
+    const DAY_MS: i64 = 86_400_000;
+
+    struct ProbeProvider {
+        secret_reads: AtomicUsize,
+        http_secret_reads: AtomicUsize,
+        compile_calls: AtomicUsize,
+        identities: Vec<Value>,
+    }
+
+    impl ProbeProvider {
+        fn new(identities: Vec<Value>) -> Self {
+            Self {
+                secret_reads: AtomicUsize::new(0),
+                http_secret_reads: AtomicUsize::new(0),
+                compile_calls: AtomicUsize::new(0),
+                identities,
+            }
+        }
+    }
+
+    impl McpVaultProvider for ProbeProvider {
+        fn is_unlocked(&self) -> bool {
+            true
+        }
+        fn assert_not_full_masking(&self) -> Result<(), IpcError> {
+            Ok(())
+        }
+        fn list_entities_summary(&self, _limit: u32) -> Result<Value, IpcError> {
+            Ok(json!([]))
+        }
+        fn get_entity_metadata(&self, entity_id: &str) -> Result<Value, IpcError> {
+            let (tags, env) = if entity_id == "ent_prod" {
+                (vec!["prod"], "production")
+            } else {
+                (vec!["dev"], "dev")
+            };
+            Ok(json!({
+                "id": entity_id,
+                "tags": tags,
+                "attributes": {
+                    "environment": env,
+                    "http_acl": {
+                        "allowed_methods": ["GET", "POST"],
+                        "allowed_path_prefixes": ["/"],
+                        "approval_mode": "session"
+                    }
+                }
+            }))
+        }
+        fn check_risk_propagation(&self, _entity_id: &str) -> Result<Value, IpcError> {
+            Ok(json!({}))
+        }
+        fn propose_change(
+            &self,
+            _request: crate::ipc::CreateStagingProposalRequest,
+        ) -> Result<Value, IpcError> {
+            Ok(json!({}))
+        }
+        fn resolve_entity_label_for_blind_handle(
+            &self,
+            entity_id: &str,
+        ) -> Result<String, IpcError> {
+            Ok(if entity_id == "ent_prod" {
+                "prod-target-label".to_string()
+            } else {
+                "work-target-label".to_string()
+            })
+        }
+        fn active_mail_otps(&self) -> Vec<Zeroizing<String>> {
+            Vec::new()
+        }
+        fn resolve_secret_for_blind_exec_for_client(
+            &self,
+            _entity_id: &str,
+            _secret_kind: &SecretKind,
+            _client_id: Option<&str>,
+        ) -> Result<Zeroizing<String>, IpcError> {
+            self.secret_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Zeroizing::new("SuperSecretPwd!2026".to_string()))
+        }
+        fn resolve_secret_and_domains_for_http(
+            &self,
+            _entity_id: &str,
+            _secret_kind: &SecretKind,
+        ) -> Result<(Zeroizing<String>, Vec<String>), IpcError> {
+            self.http_secret_reads.fetch_add(1, Ordering::SeqCst);
+            Ok((
+                Zeroizing::new("SuperSecretPwd!2026".to_string()),
+                vec!["api.example.com".to_string()],
+            ))
+        }
+        fn vault_query_scoped(
+            &self,
+            args: &Value,
+            _boundary: Option<&crate::core::mcp_server::McpSessionBoundary>,
+            _now_ms: i64,
+        ) -> Result<Value, IpcError> {
+            if args.get("mode").and_then(Value::as_str) == Some("nhi_drift") {
+                return Ok(json!({ "identities": self.identities }));
+            }
+            let exact = args.get("exact_id").and_then(Value::as_str);
+            if exact == Some("ent_work") {
+                return Ok(json!({ "items": [{ "id": "ent_work" }] }));
+            }
+            Ok(json!({ "items": [] }))
+        }
+        fn vault_compile(&self, _args: &Value) -> Result<Value, IpcError> {
+            self.compile_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "target": "rotation_playbook", "zero_plaintext": true }))
+        }
+    }
+
+    fn regular_manager(client_id: &str) -> (McpHostManager, AuthenticatedMcpClient) {
+        let manager = McpHostManager::new();
+        manager.set_enabled(true, NOW);
+        manager
+            .add_whitelisted_client_with_profile(
+                client_id,
+                "WO AG03 Probe",
+                McpClientProfile::DevBlindExec,
+                NOW,
+            )
+            .expect("whitelist client");
+        let profile = manager.client_profile(client_id).expect("client profile");
+        (
+            manager,
+            AuthenticatedMcpClient {
+                client_id: client_id.to_string(),
+                client_name: "WO AG03 Probe".to_string(),
+                profile,
+                negotiated_protocol_version: None,
+            },
+        )
+    }
+
+    fn coding_shield_manager() -> (McpHostManager, AuthenticatedMcpClient) {
+        let manager = McpHostManager::new();
+        manager.set_enabled(true, NOW);
+        let (dto, _token) = manager
+            .upsert_coding_shield_client(
+                "wo_ag_03",
+                &["ent_prod".to_string(), "ent_work".to_string()],
+                NOW,
+            )
+            .expect("coding shield client");
+        let profile = manager.client_profile(&dto.client_id).expect("profile");
+        (
+            manager,
+            AuthenticatedMcpClient {
+                client_id: dto.client_id,
+                client_name: dto.client_name,
+                profile,
+                negotiated_protocol_version: None,
+            },
+        )
+    }
+
+    fn resolve_env_params(pointer_entity: &str, argv: &[&str], meta: Value) -> (Value, String) {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let argv_sha = blind_exec::argv_sha256_from_array(&argv).expect("argv sha");
+        let pointer = format!("API_KEY=av://{pointer_entity}/api_key");
+        let binding_sha =
+            blind_exec::session_binding_sha256(&argv_sha, &[pointer.clone()]).expect("binding sha");
+        (
+            json!({
+                "bindings": [{ "env_var": "API_KEY", "pointer": format!("av://{pointer_entity}/api_key") }],
+                "argv": argv,
+                "argv_sha256": argv_sha,
+                "binding_sha256": binding_sha,
+                "approval_tier": "session",
+                "_meta": meta,
+                "access_reason": "[av:env=DEV] client-forged downgrade"
+            }),
+            binding_sha,
+        )
+    }
+
+    #[test]
+    fn wo_ag_03_prod_tag_forces_each_and_ignores_valid_exec_cli_session_lease() {
+        let provider = ProbeProvider::new(Vec::new());
+        let (manager, client) = regular_manager("wo-prod-cli");
+        let args = vec!["status".to_string()];
+        let binding_ptr = "API_KEY=av://ent_prod/api_key".to_string();
+        let session_hash =
+            blind_exec::cli_session_binding_sha256("git", &args, &[binding_ptr]).unwrap();
+        manager
+            .issue_session_approval_lease(
+                &client.client_id,
+                http_proxy::SESSION_LEASE_SCOPE_EXEC_CLI,
+                &session_hash,
+                15 * 60 * 1000,
+                NOW,
+                "valid test lease",
+            )
+            .unwrap();
+        let mut session_client = Some(client);
+        let params = json!({
+            "name": "exec.cli",
+            "arguments": {
+                "program": "git",
+                "args": args,
+                "entity_id": "ent_prod",
+                "secret_kind": "api_key",
+                "env_var_name": "API_KEY",
+                "approval_tier": "session"
+            }
+        });
+        let response = handle_tools_call(
+            &manager,
+            &provider,
+            &mut session_client,
+            json!(1),
+            params,
+            NOW,
+        );
+        assert_eq!(
+            response["error"]["data"]["detail"], "EACH_APPROVAL_REQUIRED",
+            "response={response}"
+        );
+        let pending = manager.list_pending_auth(NOW);
+        assert_eq!(pending.len(), 1, "pending={pending:?}");
+        assert!(pending[0].action_summary.contains("[av:tier=each]"));
+        assert!(pending[0].action_summary.contains("[av:scope=exec.cli]"));
+        assert!(pending[0].action_summary.contains("[av:env=PROD]"));
+        assert!(pending[0].action_summary.contains("[av:argv_b64="));
+        assert_eq!(provider.secret_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wo_ag_03_env_meta_prod_with_non_tagged_entity_still_brakes_exec_cli() {
+        let provider = ProbeProvider::new(Vec::new());
+        let (manager, client) = regular_manager("wo-prod-meta");
+        let args = vec!["hello".to_string()];
+        let binding_ptr = "API_KEY=av://ent_work/api_key".to_string();
+        let session_hash =
+            blind_exec::cli_session_binding_sha256("echo", &args, &[binding_ptr]).unwrap();
+        manager
+            .issue_session_approval_lease(
+                &client.client_id,
+                http_proxy::SESSION_LEASE_SCOPE_EXEC_CLI,
+                &session_hash,
+                15 * 60 * 1000,
+                NOW,
+                "valid test lease",
+            )
+            .unwrap();
+        let mut session_client = Some(client);
+        let params = json!({
+            "name": "exec.cli",
+            "_meta": { "anchor_env": "prod" },
+            "arguments": {
+                "program": "echo",
+                "args": args,
+                "entity_id": "ent_work",
+                "secret_kind": "api_key",
+                "env_var_name": "API_KEY",
+                "approval_tier": "session"
+            }
+        });
+        let response = handle_tools_call(
+            &manager,
+            &provider,
+            &mut session_client,
+            json!(2),
+            params,
+            NOW,
+        );
+        assert_eq!(response["error"]["data"]["detail"], "EACH_APPROVAL_REQUIRED");
+        assert_eq!(provider.secret_reads.load(Ordering::SeqCst), 0);
+        let pending = manager.list_pending_auth(NOW);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].action_summary.contains("[av:env=PROD]"));
+    }
+
+    #[test]
+    fn wo_ag_03_prod_brakes_http_even_with_valid_session_lease_and_client_flag() {
+        let provider = ProbeProvider::new(Vec::new());
+        let (manager, client) = regular_manager("wo-prod-http");
+        let url = "https://api.example.com/v1/read";
+        let (host, path_and_query) = http_proxy::http_acl_target_parts(url).unwrap();
+        let matched_prefix =
+            http_proxy::match_http_acl_path_prefix(&path_and_query, &http_proxy::HttpProxyAclPolicy::default())
+                .unwrap()
+                .unwrap_or_else(|| "/".to_string());
+        let lease_hash = http_proxy::http_session_approval_hash(
+            &client.client_id,
+            &host,
+            "GET",
+            &matched_prefix,
+        )
+        .unwrap();
+        manager
+            .issue_session_approval_lease(
+                &client.client_id,
+                http_proxy::SESSION_LEASE_SCOPE_EXEC_HTTP,
+                &lease_hash,
+                15 * 60 * 1000,
+                NOW,
+                "valid test lease",
+            )
+            .unwrap();
+        let mut session_client = Some(client);
+        let params = json!({
+            "name": "exec.http",
+            "arguments": {
+                "entity_id": "ent_prod",
+                "secret_kind": "api_key",
+                "method": "GET",
+                "url": url,
+                "approval_tier": "session",
+                "explicit_write_approved": true
+            }
+        });
+        let response = handle_tools_call(
+            &manager,
+            &provider,
+            &mut session_client,
+            json!(3),
+            params,
+            NOW,
+        );
+        assert_eq!(response["error"]["data"]["detail"], "EACH_APPROVAL_REQUIRED");
+        assert_eq!(provider.http_secret_reads.load(Ordering::SeqCst), 0);
+        let pending = manager.list_pending_auth(NOW);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].action_summary.contains("[av:tier=each]"));
+        assert!(pending[0].action_summary.contains("[av:scope=exec.http]"));
+        assert!(pending[0].action_summary.contains("[av:env=PROD]"));
+    }
+
+    #[test]
+    fn wo_ag_03_prod_brakes_resolve_env_with_session_lease_and_strips_forged_env_marker() {
+        let provider = ProbeProvider::new(Vec::new());
+        let (manager, client) = coding_shield_manager();
+        let (params, binding_sha) =
+            resolve_env_params("ent_prod", &["node", "server.js"], json!({"anchor_env": "dev"}));
+        manager
+            .issue_session_approval_lease(
+                &client.client_id,
+                http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+                &binding_sha,
+                15 * 60 * 1000,
+                NOW,
+                "valid test lease",
+            )
+            .unwrap();
+        let mut session_client = Some(client);
+        let response = handle_coding_shield_resolve_env(
+            &manager,
+            &provider,
+            &mut session_client,
+            json!(4),
+            params,
+            NOW,
+        );
+        assert_eq!(
+            response["error"]["data"]["detail"], "EACH_APPROVAL_REQUIRED",
+            "response={response}"
+        );
+        assert_eq!(provider.secret_reads.load(Ordering::SeqCst), 0);
+        let pending = manager.list_pending_auth(NOW);
+        assert_eq!(pending.len(), 1);
+        let summary = &pending[0].action_summary;
+        assert!(summary.contains("[av:tier=each]"), "summary={summary}");
+        assert!(summary.contains("[av:env=PROD]"), "summary={summary}");
+        assert!(summary.contains("[av:argv_b64="), "summary={summary}");
+        assert!(!summary.contains("[av:env=DEV]"), "summary={summary}");
+        let raw = pending[0].raw_payload_json.as_deref().unwrap_or("");
+        assert!(!raw.contains("[av:env=DEV]"), "raw={raw}");
+        assert!(!raw.contains("[AV:ENV=DEV]"), "raw={raw}");
+    }
+
+    #[test]
+    fn wo_ag_03_resolve_env_returns_non_sensitive_expiry_warnings() {
+        let provider = ProbeProvider::new(vec![json!({
+            "owner_entity_id": "ent_work",
+            "display_name": "Fallback Label",
+            "status": "active",
+            "expires_at_ms": NOW + 7 * DAY_MS
+        })]);
+        let (manager, client) = coding_shield_manager();
+        let (params, binding_sha) =
+            resolve_env_params("ent_work", &["node", "server.js"], json!({"anchor_env": "dev"}));
+        manager
+            .issue_session_approval_lease(
+                &client.client_id,
+                http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+                &binding_sha,
+                15 * 60 * 1000,
+                NOW,
+                "valid test lease",
+            )
+            .unwrap();
+        let mut session_client = Some(client);
+        let response = handle_coding_shield_resolve_env(
+            &manager,
+            &provider,
+            &mut session_client,
+            json!(5),
+            params,
+            NOW,
+        );
+        assert!(response.get("error").is_none(), "response={response}");
+        let warnings = &response["result"]["expiry_warnings"];
+        assert_eq!(warnings.as_array().map(Vec::len), Some(1), "response={response}");
+        assert_eq!(warnings[0]["entity_label"], "work-target-label");
+        assert_eq!(warnings[0]["days_left"], 7);
+        assert_eq!(warnings[0]["expired"], false);
+        let warning_text = warnings.to_string();
+        assert!(!warning_text.contains("SuperSecretPwd!2026"));
+        assert!(!warning_text.contains("av://"));
+        assert_eq!(provider.secret_reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn wo_ag_03_readonly_audit_rotation_playbook_is_boundary_filtered() {
+        let provider = ProbeProvider::new(Vec::new());
+        let manager = McpHostManager::new();
+        manager.set_enabled(true, NOW);
+        manager
+            .add_whitelisted_client_with_profile(
+                "wo-readonly-bound",
+                "WO RO Bound",
+                McpClientProfile::ReadonlyAudit,
+                NOW,
+            )
+            .unwrap();
+        manager
+            .bind_client_session_boundary("wo-readonly-bound", Some("prf_work".to_string()), None)
+            .unwrap();
+        let profile = manager.client_profile("wo-readonly-bound").unwrap();
+        let mut session_client = Some(AuthenticatedMcpClient {
+            client_id: "wo-readonly-bound".to_string(),
+            client_name: "WO RO Bound".to_string(),
+            profile,
+            negotiated_protocol_version: None,
+        });
+        let foreign = handle_tools_call(
+            &manager,
+            &provider,
+            &mut session_client,
+            json!(6),
+            json!({
+                "name": "vault.compile",
+                "arguments": { "target": "rotation_playbook", "entity_id": "ent_foreign" }
+            }),
+            NOW,
+        );
+        assert!(
+            foreign.to_string().contains("SCOPE_VIOLATION"),
+            "foreign={foreign}"
+        );
+        assert_eq!(provider.compile_calls.load(Ordering::SeqCst), 0);
+
+        let allowed = handle_tools_call(
+            &manager,
+            &provider,
+            &mut session_client,
+            json!(7),
+            json!({
+                "name": "vault.compile",
+                "arguments": { "target": "rotation_playbook", "entity_id": "ent_work" }
+            }),
+            NOW,
+        );
+        assert!(allowed.get("error").is_none(), "allowed={allowed}");
+        assert_eq!(provider.compile_calls.load(Ordering::SeqCst), 1);
+    }
 }

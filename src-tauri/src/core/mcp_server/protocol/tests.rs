@@ -47,7 +47,7 @@
                         region_code: None,
                         group_ids: Vec::new(),
                         status: None,
-                        tags: vec!["prod".to_string()],
+                        tags: vec!["dev".to_string()],
                         attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
                             platform_name: "ExampleCloud".to_string(),
                             service_type: ServiceType::SocialCustom,

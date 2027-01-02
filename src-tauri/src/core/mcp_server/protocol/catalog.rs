@@ -264,7 +264,7 @@ pub(crate) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
 
     tools.push(json!({
         "name": "vault.query",
-        "description": "统一多维只读查询（entities / topology / audit / billing / recovery / rotation_impact / overview / env_bindings / risk_propagation，零密料）",
+        "description": "统一多维只读查询（entities / topology / audit / billing / recovery / rotation_impact / overview / env_bindings / risk_propagation / nhi_drift，零密料；nhi_drift 只读返回会话档案边界内的机器身份到期、14 天临期、Scope 漂移与高危权限摘要）",
         "annotations": {
             "title": "Unified Vault Query",
             "readOnlyHint": true,
@@ -275,7 +275,7 @@ pub(crate) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": { "type": "string", "enum": ["entities", "topology", "audit", "billing", "recovery", "rotation_impact", "overview", "env_bindings", "risk_propagation"] },
+                "mode": { "type": "string", "enum": ["entities", "topology", "audit", "billing", "recovery", "rotation_impact", "overview", "env_bindings", "risk_propagation", "nhi_drift"] },
                 "entity_id": { "type": "string" },
                 "query": { "type": "string" },
                 "entity_type": { "type": "string" },
@@ -289,7 +289,7 @@ pub(crate) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
 
     tools.push(json!({
         "name": "vault.compile",
-        "description": "编译零明文多语言接入代码片段、.anchorvault.json 指针模板与应急轮换清单",
+        "description": "编译零明文多语言接入代码片段、.anchorvault.json 指针模板与应急轮换清单；rotation_playbook 按 entity_id 生成零明文分步剧本（双阶段重叠指引，仅展示不自动改密/不自动轮换）",
         "annotations": {
             "title": "Compile Zero-Plaintext Snippets",
             "readOnlyHint": true,
@@ -300,7 +300,7 @@ pub(crate) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": { "type": "string", "enum": ["node", "python", "rust", "go", "shell", "docker_compose", "anchorvault_json", "rotation_checklist", "agents_md"] },
+                "target": { "type": "string", "enum": ["node", "python", "rust", "go", "shell", "docker_compose", "anchorvault_json", "rotation_checklist", "rotation_playbook", "agents_md"] },
                 "entity_id": { "type": "string" },
                 "entity_ids": { "type": "array", "items": { "type": "string" } },
                 "project_name": { "type": "string" }

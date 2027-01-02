@@ -19,7 +19,7 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 
@@ -32,9 +32,23 @@ mod git_hook;
 
 const ENV_CLIENT_ID: &str = "ANCHOR_MCP_CLIENT_ID";
 const ENV_HANDSHAKE_TOKEN: &str = "ANCHOR_MCP_HANDSHAKE_TOKEN";
+const ENV_ANCHOR_ENV: &str = "ANCHOR_ENV";
 const STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
 const MAX_SCAN_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 12;
+
+thread_local! {
+    static SELECTED_ENV: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn selected_env() -> Option<String> {
+    SELECTED_ENV.with(|slot| slot.borrow().clone())
+}
+
+fn set_selected_env(value: Option<String>) {
+    SELECTED_ENV.with(|slot| *slot.borrow_mut() = value);
+}
 
 #[cfg(windows)]
 const DEFAULT_ENDPOINT: &str = r"\\.\pipe\anchor-vault-mcp";
@@ -86,13 +100,164 @@ fn default_endpoint() -> String {
     }
 }
 
+fn normalize_env_name(raw: &str) -> Result<String, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.len() > 32
+        || !lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(format!("invalid environment name: {raw:?}"));
+    }
+    Ok(match lower.as_str() {
+        "production" => "prod".to_string(),
+        "development" => "dev".to_string(),
+        "stage" => "staging".to_string(),
+        _ => lower,
+    })
+}
+
+fn is_valid_env_key(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn manifest_bindings_from_node(
+    node: &Value,
+    env_name: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    if let Some(map) = node.as_object() {
+        for (key, value) in map {
+            let pointer = value
+                .as_str()
+                .or_else(|| value.get("pointer").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!("env_profiles.{env_name}.{key} 缺少字符串 pointer")
+                })?;
+            if !is_valid_env_key(key) {
+                return Err(format!(
+                    "env_profiles.{env_name} 含非法环境变量名: {key}"
+                ));
+            }
+            if !is_valid_av_pointer(pointer) {
+                return Err(format!(
+                    "env_profiles.{env_name}.{key} 含非法 av:// 指针"
+                ));
+            }
+            out.push((key.clone(), pointer.to_string()));
+        }
+        return Ok(out);
+    }
+    if let Some(items) = node.as_array() {
+        for item in items {
+            let key = item
+                .get("env_var")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("env"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            let pointer = item
+                .get("pointer")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if !is_valid_env_key(key) || !is_valid_av_pointer(pointer) {
+                return Err(format!(
+                    "env_profiles.{env_name} 含非法绑定条目（需 env_var + av:// pointer）"
+                ));
+            }
+            out.push((key.to_string(), pointer.to_string()));
+        }
+        return Ok(out);
+    }
+    Err(format!("env_profiles.{env_name} 必须是对象或数组"))
+}
+
+fn read_env_profile_bindings(
+    base_dir: Option<&str>,
+    env_name: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let base = base_dir
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = base.join(".anchorvault.json");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("无法读取 {}: {err}", path.display())),
+    };
+    if raw.len() > MAX_SCAN_FILE_BYTES as usize {
+        return Err(format!("{} 超过 1 MiB 上限", path.display()));
+    }
+    let manifest: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("{} 不是合法 JSON: {err}", path.display()))?;
+    let Some(profiles) = manifest.get("env_profiles") else {
+        return match manifest.get("bindings") {
+            Some(node) => manifest_bindings_from_node(node, env_name),
+            None => Ok(Vec::new()),
+        };
+    };
+    let profile_map = profiles
+        .as_object()
+        .ok_or_else(|| ".anchorvault.json env_profiles 必须是对象".to_string())?;
+    let matched = profile_map.iter().find(|(key, _)| {
+        normalize_env_name(key).ok().as_deref() == Some(env_name)
+    });
+    let Some((_, profile)) = matched else {
+        return Err(format!(
+            ".anchorvault.json env_profiles 缺少环境档位: {env_name}"
+        ));
+    };
+    let node = profile.get("bindings").unwrap_or(profile);
+    manifest_bindings_from_node(node, env_name)
+}
+
+fn hydrate_env_profile(config: &mut BridgeConfig) -> Result<(), String> {
+    let Some(env_name) = selected_env() else {
+        return Ok(());
+    };
+    if config.exec_command.is_empty() {
+        // --stdio / --doctor / --scan only need the normalized environment metadata.
+        return Ok(());
+    }
+    let profile_bindings =
+        read_env_profile_bindings(config.repo_dir.as_deref(), &env_name)?;
+    for (key, pointer) in profile_bindings {
+        if !config
+            .inject_envs
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(&key))
+        {
+            config.inject_envs.push((key, pointer));
+        }
+    }
+    if config.inject_envs.is_empty() {
+        return Err(format!(
+            "--env {env_name} 未提供任何绑定；请在 .anchorvault.json 的 env_profiles 或 --inject-env 中配置"
+        ));
+    }
+    config.inject_envs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(())
+}
+
 fn print_usage() {
     eprintln!(
         "anchor-mcp-bridge — Anchor Vault local MCP stdio bridge & offline perimeter scanner\n\
          Usage:\n\
-           anchor-mcp-bridge [--stdio] [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
+          anchor-mcp-bridge [--stdio] [--env <dev|staging|prod>] [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
           anchor-mcp-bridge --doctor [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
-          anchor-mcp-bridge --inject-env <KEY=av://entity_id/field> [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
+          anchor-mcp-bridge --inject-env <KEY=av://entity_id/field> [--env <dev|staging|prod>] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
           anchor-mcp-bridge --coding-guard [--stdio] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>]\n\
             (PreToolUse + PostToolUse + UserPromptSubmit; auto-loads .avignore from event cwd/process cwd)\n\
           anchor-mcp-bridge --git-pre-commit [--repo <dir>] [--json]\n\
@@ -102,6 +267,7 @@ fn print_usage() {
          Environment:\n\
            {ENV_CLIENT_ID}         Whitelisted MCP client ID (overridden by --client-id)\n\
            {ENV_HANDSHAKE_TOKEN}   One-time handshake token (overridden by --token-env)\n\
+           {ENV_ANCHOR_ENV}        Optional normalized environment profile (overridden by --env)\n\
          Default endpoint: {}",
         default_endpoint()
     );
@@ -115,7 +281,11 @@ fn non_empty_env(name: &str) -> Option<String> {
 }
 
 fn parse_args() -> Result<Option<BridgeConfig>, String> {
-    parse_args_from(std::env::args().skip(1), non_empty_env)
+    let mut config = parse_args_from(std::env::args().skip(1), non_empty_env)?;
+    if let Some(config) = config.as_mut() {
+        hydrate_env_profile(config)?;
+    }
+    Ok(config)
 }
 
 fn parse_args_from<I, F>(args_iter: I, env_lookup: F) -> Result<Option<BridgeConfig>, String>
@@ -127,6 +297,7 @@ where
     let mut endpoint: Option<String> = None;
     let mut client_id: Option<String> = None;
     let mut token_env_name: String = ENV_HANDSHAKE_TOKEN.to_string();
+    let mut env_name: Option<String> = None;
     let mut doctor = false;
     let mut coding_guard = false;
     let mut scan_dir: Option<String> = None;
@@ -247,6 +418,12 @@ where
                 }
                 endpoint = Some(val);
             }
+            "--env" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --env".to_string())?;
+                env_name = Some(normalize_env_name(&val)?);
+            }
             "--client-id" => {
                 let val = args
                     .next()
@@ -295,6 +472,14 @@ where
 
     let resolved_client_id = client_id.or_else(|| env_lookup(ENV_CLIENT_ID));
     let resolved_token = env_lookup(&token_env_name);
+    let resolved_env = match env_name {
+        Some(value) => Some(value),
+        None => match env_lookup(ENV_ANCHOR_ENV) {
+            Some(value) => Some(normalize_env_name(&value)?),
+            None => None,
+        },
+    };
+    set_selected_env(resolved_env);
 
     Ok(Some(BridgeConfig {
         endpoint: endpoint.unwrap_or_else(default_endpoint),
@@ -417,6 +602,60 @@ fn inject_initialize_auth(
             serialized
         }
         Err(_) => raw_line.to_string(),
+    }
+}
+
+/// 在认证注入之后，为三条受环境刹车的请求附加桥接层选定的规范化环境标。
+/// 该元数据只信任 `--env` / `ANCHOR_ENV`，覆盖客户端原有的 `_meta.anchor_env`，防止自报降级。
+fn inject_bridge_request(
+    raw_line: &str,
+    client_id: Option<&str>,
+    handshake_token: Option<&str>,
+    env_name: Option<&str>,
+) -> String {
+    let authenticated = inject_initialize_auth(raw_line, client_id, handshake_token);
+    let Some(env_name) = env_name else {
+        return authenticated;
+    };
+    let trimmed = authenticated.trim();
+    if trimmed.is_empty() {
+        return authenticated;
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(trimmed) else {
+        return authenticated;
+    };
+    let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+    let relevant = method == "coding_shield/resolve_env"
+        || (method == "tools/call"
+            && value
+                .get("params")
+                .and_then(|params| params.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| {
+                    matches!(
+                        name,
+                        "exec.cli" | "exec.http" | "vault.request_blind_handle"
+                    )
+                }));
+    if !relevant {
+        return authenticated;
+    }
+    let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) else {
+        return authenticated;
+    };
+    let meta = params.entry("_meta".to_string()).or_insert_with(|| json!({}));
+    if !meta.is_object() {
+        *meta = json!({});
+    }
+    if let Some(meta) = meta.as_object_mut() {
+        meta.insert("anchor_env".to_string(), Value::String(env_name.to_string()));
+    }
+    match serde_json::to_string(&value) {
+        Ok(mut serialized) => {
+            serialized.push('\n');
+            serialized
+        }
+        Err(_) => authenticated,
     }
 }
 
@@ -715,11 +954,101 @@ fn compute_inject_env_binding_hashes(
     Ok((argv, argv_sha256, binding_sha256))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpiryWarning {
+    #[allow(dead_code)]
+    entity_label: String,
+    days_left: i64,
+    expired: bool,
+}
+
+#[derive(Debug)]
+struct InjectEnvResolution {
+    resolved: Vec<(String, Zeroizing<String>)>,
+    expiry_warnings: Vec<ExpiryWarning>,
+}
+
+fn parse_expiry_warnings(resolve_resp: &Value) -> Vec<ExpiryWarning> {
+    resolve_resp
+        .get("result")
+        .and_then(|result| result.get("expiry_warnings"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let label: String = item
+                        .get("entity_label")?
+                        .as_str()?
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(96)
+                        .collect();
+                    Some(ExpiryWarning {
+                        entity_label: label,
+                        days_left: item.get("days_left")?.as_i64()?,
+                        expired: item.get("expired")?.as_bool()?,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 仅输出聚合计数与最短剩余天数，严禁把 entity_label、av:// 指针或密料带到 stderr。
+fn format_expiry_warning(warnings: &[ExpiryWarning]) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let expired = warnings.iter().filter(|warning| warning.expired).count();
+    let soon = warnings.len().saturating_sub(expired);
+    if expired == 0 {
+        let min_days = warnings
+            .iter()
+            .map(|warning| warning.days_left.max(0))
+            .min()
+            .unwrap_or(0);
+        let (noun, verb) = if warnings.len() == 1 {
+            ("credential", "expires")
+        } else {
+            ("credentials", "expire")
+        };
+        return Some(format!(
+            "[anchor-vault] warning: {} {noun} {verb} in {min_days}d — run rotation playbook",
+            warnings.len()
+        ));
+    }
+    if soon == 0 {
+        let (noun, verb) = if expired == 1 {
+            ("credential", "has")
+        } else {
+            ("credentials", "have")
+        };
+        return Some(format!(
+            "[anchor-vault] warning: {expired} {noun} {verb} expired — run rotation playbook"
+        ));
+    }
+    Some(format!(
+        "[anchor-vault] warning: {expired} expired, {soon} expiring within 14d — run rotation playbook"
+    ))
+}
+
+fn write_expiry_warning<W: Write>(
+    writer: &mut W,
+    warnings: &[ExpiryWarning],
+) -> io::Result<()> {
+    if let Some(line) = format_expiry_warning(warnings) {
+        writer.write_all(line.as_bytes())?;
+        writer.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 fn execute_inject_env_sequence<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     config: &BridgeConfig,
-) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+) -> Result<InjectEnvResolution, String> {
     let init_raw = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -751,19 +1080,23 @@ fn execute_inject_env_sequence<R: BufRead, W: Write>(
         .iter()
         .map(|(k, ptr)| json!({ "env_var": k, "pointer": ptr }))
         .collect();
+    let mut resolve_params = json!({
+        "bindings": bindings,
+        "argv": argv_canonical,
+        "argv_sha256": argv_sha256,
+        "binding_sha256": binding_sha256,
+        "approval_tier": "session",
+    });
+    if let Some(env_name) = selected_env() {
+        resolve_params["_meta"] = json!({ "anchor_env": env_name });
+    }
     let resolve_frame = format!(
         "{}\n",
         json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "coding_shield/resolve_env",
-            "params": {
-                "bindings": bindings,
-                "argv": argv_canonical,
-                "argv_sha256": argv_sha256,
-                "binding_sha256": binding_sha256,
-                "approval_tier": "session",
-            }
+            "params": resolve_params,
         })
     );
     let resolve_resp =
@@ -771,6 +1104,7 @@ fn execute_inject_env_sequence<R: BufRead, W: Write>(
     if let Some(err) = resolve_resp.get("error") {
         return Err(format_vault_rpc_error(err, "coding_shield/resolve_env"));
     }
+    let expiry_warnings = parse_expiry_warnings(&resolve_resp);
 
     let resolved_map = resolve_resp
         .get("result")
@@ -786,7 +1120,10 @@ fn execute_inject_env_sequence<R: BufRead, W: Write>(
             .ok_or_else(|| format!("桌面金库未返回环境变量 {env_var} 的解析结果"))?;
         out.push((env_var.clone(), Zeroizing::new(val.to_string())));
     }
-    Ok(out)
+    Ok(InjectEnvResolution {
+        resolved: out,
+        expiry_warnings,
+    })
 }
 
 const MAX_FORWARD_PENDING_BYTES: usize = 64 * 1024;
@@ -1370,10 +1707,12 @@ fn run_bridge(config: &BridgeConfig) -> Result<(), String> {
         match input.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
-                let outbound = inject_initialize_auth(
+                let env_name = selected_env();
+                let outbound = inject_bridge_request(
                     &line,
                     config.client_id.as_deref(),
                     config.handshake_token.as_deref(),
+                    env_name.as_deref(),
                 );
                 if writer.write_all(outbound.as_bytes()).is_err() || writer.flush().is_err() {
                     break;
@@ -1422,7 +1761,11 @@ fn run_inject_env(config: &BridgeConfig) -> Result<i32, String> {
     drop(writer);
     drop(pipe);
     let resolved = resolved?;
-    spawn_with_injected_env(&config.exec_command, resolved)
+    {
+        let mut stderr = io::stderr().lock();
+        let _ = write_expiry_warning(&mut stderr, &resolved.expiry_warnings);
+    }
+    spawn_with_injected_env(&config.exec_command, resolved.resolved)
 }
 
 #[cfg(not(windows))]
@@ -1468,10 +1811,12 @@ fn run_bridge(config: &BridgeConfig) -> Result<(), String> {
         match input.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
-                let outbound = inject_initialize_auth(
+                let env_name = selected_env();
+                let outbound = inject_bridge_request(
                     &line,
                     config.client_id.as_deref(),
                     config.handshake_token.as_deref(),
+                    env_name.as_deref(),
                 );
                 if writer.write_all(outbound.as_bytes()).is_err() || writer.flush().is_err() {
                     break;
@@ -1527,7 +1872,11 @@ fn run_inject_env(config: &BridgeConfig) -> Result<i32, String> {
     let resolved = execute_inject_env_sequence(&mut reader, &mut writer, config);
     let _ = writer.shutdown(Shutdown::Both);
     let resolved = resolved?;
-    spawn_with_injected_env(&config.exec_command, resolved)
+    {
+        let mut stderr = io::stderr().lock();
+        let _ = write_expiry_warning(&mut stderr, &resolved.expiry_warnings);
+    }
+    spawn_with_injected_env(&config.exec_command, resolved.resolved)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2536,9 +2885,9 @@ mod tests {
         let mut writer = Vec::new();
         let resolved = execute_inject_env_sequence(&mut reader, &mut writer, &cfg)
             .expect("inject_env sequence ok");
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].0, "OPENAI_API_KEY");
-        assert_eq!(resolved[0].1.as_str(), "sk-test-mem-only");
+        assert_eq!(resolved.resolved.len(), 1);
+        assert_eq!(resolved.resolved[0].0, "OPENAI_API_KEY");
+        assert_eq!(resolved.resolved[0].1.as_str(), "sk-test-mem-only");
         let written: Vec<Value> = String::from_utf8(writer.clone())
             .unwrap()
             .lines()
@@ -2648,5 +2997,214 @@ mod tests {
         let rendered = String::from_utf8(out).expect("valid utf8 output");
         assert_eq!(rendered, "前缀[REDACTED]");
         assert!(!rendered.contains(secret));
+    }
+
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            set_selected_env(None);
+        }
+    }
+
+    #[test]
+    fn wo_ag_03_env_profiles_are_optional_and_canonicalized() {
+        let _env_guard = EnvGuard;
+        let dir = make_temp_scan_dir("env_profiles");
+        let manifest = r#"{
+            "schema_version": "1.0",
+            "bindings": { "LEGACY_KEY": "av://entity/ent_legacy/api_key" },
+            "env_profiles": {
+                "dev": { "bindings": { "API_KEY": "av://entity/ent_dev/api_key" } },
+                "staging": { "API_KEY": { "pointer": "av://entity/ent_stage/api_key" } },
+                "production": { "bindings": [ { "env_var": "API_KEY", "pointer": "av://entity/ent_prod/api_key" } ] }
+            }
+        }"#;
+        fs::write(dir.join(".anchorvault.json"), manifest).expect("write manifest");
+        let dir_str = dir.to_string_lossy().to_string();
+        let prod_bindings = read_env_profile_bindings(Some(&dir_str), "prod")
+            .expect("prod env profile");
+        assert_eq!(
+            prod_bindings,
+            vec![(
+                "API_KEY".to_string(),
+                "av://entity/ent_prod/api_key".to_string()
+            )]
+        );
+        assert!(read_env_profile_bindings(Some(&dir_str), "qa")
+            .expect_err("missing explicit profile must fail closed")
+            .contains("缺少环境档位"));
+
+        let _cfg = parse_args_from(
+            vec![
+                "--env".to_string(),
+                "production".to_string(),
+                "--inject-env".to_string(),
+                "API_KEY=av://entity/ent_manual/api_key".to_string(),
+                "--".to_string(),
+                "node".to_string(),
+                "server.js".to_string(),
+            ],
+            |_| None,
+        )
+        .expect("parse env")
+        .expect("config");
+        assert_eq!(selected_env().as_deref(), Some("prod"));
+        let _env_cfg = parse_args_from(
+            vec!["--stdio".to_string()],
+            |name| (name == ENV_ANCHOR_ENV).then(|| "production".to_string()),
+        )
+        .expect("parse env fallback")
+        .expect("config");
+        assert_eq!(selected_env().as_deref(), Some("prod"));
+
+        let mut hydrated = parse_args_from(
+            vec![
+                "--env".to_string(),
+                "prod".to_string(),
+                "--repo".to_string(),
+                dir_str.clone(),
+                "--".to_string(),
+                "node".to_string(),
+                "server.js".to_string(),
+            ],
+            |_| None,
+        )
+        .expect("parse profile command")
+        .expect("config");
+        assert!(hydrated.inject_envs.is_empty());
+        hydrate_env_profile(&mut hydrated).expect("hydrate env bindings");
+        assert_eq!(
+            hydrated.inject_envs,
+            vec![(
+                "API_KEY".to_string(),
+                "av://entity/ent_prod/api_key".to_string()
+            )]
+        );
+
+        fs::write(
+            dir.join(".anchorvault.json"),
+            r#"{"bindings":{"LEGACY_KEY":"av://entity/ent_legacy/api_key"}}"#,
+        )
+        .expect("write legacy manifest");
+        let legacy = read_env_profile_bindings(Some(&dir_str), "prod")
+            .expect("legacy manifest without env_profiles stays compatible");
+        assert_eq!(
+            legacy,
+            vec![(
+                "LEGACY_KEY".to_string(),
+                "av://entity/ent_legacy/api_key".to_string()
+            )]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wo_ag_03_expiry_warning_is_single_safe_line_and_env_metadata_is_sent() {
+        let _env_guard = EnvGuard;
+        set_selected_env(Some("prod".to_string()));
+        let cfg = BridgeConfig {
+            endpoint: r"\\.\pipe\anchor-vault-mcp".to_string(),
+            client_id: Some("cursor".to_string()),
+            handshake_token: Some("avm_tok".to_string()),
+            doctor: false,
+            coding_guard: false,
+            scan_dir: None,
+            json_output: false,
+            inject_envs: vec![(
+                "API_KEY".to_string(),
+                "av://entity/ent_prod/api_key".to_string(),
+            )],
+            exec_command: vec!["node".to_string(), "server.js".to_string()],
+            git_pre_commit: false,
+            git_hook_install: false,
+            git_hook_uninstall: false,
+            repo_dir: None,
+            seal_from_command: false,
+            seal_title: None,
+            seal_field: None,
+            seal_service: None,
+        };
+        let frames = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resolved\":{\"API_KEY\":\"sk-test-mem-only\"},\"expiry_warnings\":[{\"entity_label\":\"Prod AWS key\",\"days_left\":5,\"expired\":false}]}}\n"
+        );
+        let mut reader = Cursor::new(frames.as_bytes());
+        let mut writer = Vec::new();
+        let resolved = execute_inject_env_sequence(&mut reader, &mut writer, &cfg)
+            .expect("inject_env sequence");
+        assert_eq!(resolved.resolved.len(), 1);
+        assert_eq!(resolved.expiry_warnings.len(), 1);
+        assert_eq!(resolved.expiry_warnings[0].entity_label, "Prod AWS key");
+        assert_eq!(resolved.expiry_warnings[0].days_left, 5);
+        let written: Vec<Value> = String::from_utf8(writer)
+            .expect("utf8 frames")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json frame"))
+            .collect();
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[1]["params"]["_meta"]["anchor_env"], "prod");
+
+        let mut stderr = Vec::new();
+        write_expiry_warning(&mut stderr, &resolved.expiry_warnings).expect("stderr warning");
+        let text = String::from_utf8(stderr).expect("utf8 stderr");
+        assert_eq!(
+            text,
+            "[anchor-vault] warning: 1 credential expires in 5d — run rotation playbook\n"
+        );
+        assert_eq!(text.lines().count(), 1);
+        assert!(!text.contains("Prod AWS key"));
+        assert!(!text.contains("av://"));
+        assert!(!text.contains("sk-test"));
+        let expired = format_expiry_warning(&[ExpiryWarning {
+            entity_label: "must-not-appear".to_string(),
+            days_left: -2,
+            expired: true,
+        }])
+        .expect("expired warning");
+        assert_eq!(
+            expired,
+            "[anchor-vault] warning: 1 credential has expired — run rotation playbook"
+        );
+        assert!(!expired.contains("must-not-appear"));
+    }
+
+    #[test]
+    fn wo_ag_03_bridge_env_metadata_overrides_client_downgrade_for_target_calls() {
+        let _env_guard = EnvGuard;
+        set_selected_env(None);
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "exec.cli",
+                "arguments": { "program": "echo", "approval_tier": "session" },
+                "_meta": { "anchor_env": "dev" }
+            }
+        })
+        .to_string();
+        let secured = inject_bridge_request(&raw, None, None, Some("prod"));
+        let secured_json: Value = serde_json::from_str(secured.trim()).expect("json");
+        assert_eq!(
+            secured_json["params"]["_meta"]["anchor_env"],
+            Value::String("prod".to_string())
+        );
+        let passthrough = inject_bridge_request(&raw, None, None, None);
+        assert_eq!(passthrough, raw);
+
+        let resolve_raw = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "coding_shield/resolve_env",
+            "params": { "bindings": [], "_meta": { "anchor_env": "dev" } }
+        })
+        .to_string();
+        let resolve_secured = inject_bridge_request(&resolve_raw, None, None, Some("prod"));
+        let resolve_json: Value =
+            serde_json::from_str(resolve_secured.trim()).expect("json resolve");
+        assert_eq!(
+            resolve_json["params"]["_meta"]["anchor_env"],
+            Value::String("prod".to_string())
+        );
     }
 }
