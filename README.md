@@ -64,15 +64,17 @@ Anchor Vault integrates **Step-5** (`step-5`, OpenAI-compatible `POST /v1/chat/c
 - **Architecture**: `SQLCipher Vault -> Rust Airlock Redactor -> Step-5 (reasoning_effort=low, max_tokens=256) -> ai_traces / Local L0 Fallback`
 - **UI Indicator**: One-click **Step-5** preset in `AiProviderPanel` (`https://api.stepfun.ai/v1`, `model="step-5"`, `max_tokens=256`, `daily_token_limit=2000`) and top-bar **`Powered by Step-5`** badge in `IdeConsole` (automatically masked in Full Privacy mode).
 - **Run (Key Never Enters Frontend or Repo)**:
+  - **Production**: create a vault credential entity holding the StepFun API Key, then bind it as `credential_entity_id` on the Step-5 provider in `AiProviderPanel` (click **Step-5**, pick the credential entity above). Production reads credentials only from the Vault ColdStore through `credential_entity_id`; all external/non-loopback providers without a bound vault credential fail closed with `PROVIDER_CREDENTIAL_MISSING`. `STEP_API_KEY` is never read in production.
+  - `STEP_API_KEY` is **only** for developers manually running the `--ignored` live smoke test below.
 
 ```powershell
-# Option A (recommended): store API key in Anchor Vault ColdStore and bind credential_entity_id in UI.
-# Option B (env fallback): set STEP_API_KEY in shell before launching or running the live smoke test:
-$env:STEP_API_KEY = "<your-stepfun-api-key>"
+# Production: bind credential_entity_id in the UI; no API key env var is read at runtime.
 pnpm tauri dev
 
-# Minimal live smoke verification (sends only Airlock-sanitized risk counters, <= 256 output tokens):
+# Developer-only minimal live smoke verification (sends only Airlock-sanitized risk counters, <= 256 output tokens):
+$env:STEP_API_KEY = "<your-stepfun-api-key>"
 cargo test -p anchor-vault --lib -- live_step5_risk_analysis_smoke --ignored --nocapture
+Remove-Item Env:STEP_API_KEY
 ```
 
 - **Verified Live Call Example** (`reasoning_effort: "low"`, `max_tokens: 256`, Airlock redacted `4` sensitive tokens -> `{{AV_TOK_*}}`, latency `2146 ms`, tokens `prompt: 107 / completion: 80 / total: 187`):

@@ -287,7 +287,8 @@
             .collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 18);
+        // 现代 2026-07-28 会话（initialize 未声明旧版本）：DevBlindExec 19 个可见工具隐藏 5 个弃用工具 = 14。
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 14);
         // 帧 3：mail_messages 零权限硬拦截
         assert_eq!(lines[2]["error"]["data"]["detail"], "MCP_MAIL_ZERO_PERMISSION");
         // 帧 4：元数据返回且活跃 OTP 618294 与内联密料 InlineLeakSecret#99 均被气闸抹除
@@ -524,7 +525,11 @@
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
-                "params": { "client_id": "dev-client", "handshake_token": dev_token.as_str() }
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "client_id": "dev-client",
+                    "handshake_token": dev_token.as_str()
+                }
             })
             .to_string(),
             now_ms,
@@ -542,7 +547,7 @@
             now_ms,
         );
         let dev_tools = dev_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(dev_tools.len(), 18);
+        assert_eq!(dev_tools.len(), 19);
 
         let expected_annotations: &[(&str, bool, bool, bool, bool)] = &[
             ("vault.list_entities_summary", true, false, true, false),
@@ -581,7 +586,11 @@
                 "jsonrpc": "2.0",
                 "id": 10,
                 "method": "initialize",
-                "params": { "client_id": "audit-client", "handshake_token": ro_token.as_str() }
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "client_id": "audit-client",
+                    "handshake_token": ro_token.as_str()
+                }
             })
             .to_string(),
             now_ms,
@@ -2007,9 +2016,9 @@
         );
         assert!(list.get("error").is_none(), "list={list}");
         assert_eq!(list["result"]["_meta"]["cache"]["ttlMs"], 300_000);
-        assert_eq!(list["result"]["_meta"]["cache"]["cacheScope"], "session");
+        assert_eq!(list["result"]["_meta"]["cache"]["cacheScope"], "private");
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 14);
         for tool in tools {
             assert_eq!(
                 tool["inputSchema"]["$schema"],
@@ -2044,7 +2053,7 @@
         );
         assert!(res_list.get("error").is_none(), "res_list={res_list}");
         assert_eq!(res_list["result"]["_meta"]["cache"]["ttlMs"], 600_000);
-        assert_eq!(res_list["result"]["_meta"]["cache"]["cacheScope"], "session");
+        assert_eq!(res_list["result"]["_meta"]["cache"]["cacheScope"], "private");
 
         let res_read = handle_mcp_jsonrpc_line(
             &mgr,
@@ -2063,7 +2072,7 @@
         assert_eq!(res_read["result"]["_meta"]["cache"]["ttlMs"], 60_000);
         assert_eq!(
             res_read["result"]["_meta"]["cache"]["cacheScope"],
-            "session"
+            "private"
         );
         let overview: Value = serde_json::from_str(
             res_read["result"]["contents"][0]["text"]
@@ -2275,7 +2284,7 @@
             now_ms,
         );
         assert!(list.get("error").is_none(), "list={list}");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 19);
         assert_eq!(list["result"]["_meta"]["cache"]["ttlMs"], 300_000);
 
         let call = handle_mcp_jsonrpc_line(
@@ -3938,8 +3947,8 @@
         let tools = catalog["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            19,
-            "AdminCurator 保持 19 工具配额（payment.spend_request 占用 legacy vault.propose_change 目录槽位）"
+            20,
+            "AdminCurator 单源目录配额 20 工具（vault.propose_change 与 payment.spend_request 同时投影）"
         );
         let payment = tools
             .iter()
@@ -3965,7 +3974,7 @@
             payment["inputSchema"]["properties"]["amount_major"]["type"],
             json!(["string", "number"])
         );
-        // 写入白名单保留两者：AdminCurator 仍可调用 legacy propose_change（仅目录投影让位配额）
+        // 单源一致：AdminCurator 的白名单与目录投影同时包含 legacy propose_change 与 payment.spend_request。
         assert!(super::catalog::is_tool_allowed_for_profile(
             "vault.propose_change",
             McpClientProfile::AdminCurator
@@ -3983,11 +3992,11 @@
             McpClientProfile::ReadonlyAudit
         ));
 
-        // DevBlindExec 维持最小权限目录：18 工具既有契约不回归（payment 可调用但不在目录投影内）
+        // DevBlindExec 单源目录 19 工具：payment.spend_request 与白名单一致地投影（不再让位）。
         let dev = super::catalog::mcp_tools_catalog(McpClientProfile::DevBlindExec);
         let dev_tools = dev["tools"].as_array().unwrap();
-        assert_eq!(dev_tools.len(), 18);
-        assert!(dev_tools.iter().all(|t| t["name"] != "payment.spend_request"));
+        assert_eq!(dev_tools.len(), 19);
+        assert!(dev_tools.iter().any(|t| t["name"] == "payment.spend_request"));
         let ro = super::catalog::mcp_tools_catalog(McpClientProfile::ReadonlyAudit);
         assert_eq!(ro["tools"].as_array().unwrap().len(), 8);
 

@@ -1,7 +1,9 @@
 //! MCP JSON-RPC 2.0 方法分发（initialize / resources / prompts / tools/list 等）与会话锁档边界守卫。
 
 use super::*;
-use super::catalog::{effective_client_profile, mcp_catalog_sha256, mcp_tools_catalog};
+use super::catalog::{
+    deprecation_notice, effective_client_profile, mcp_catalog_sha256, mcp_tools_catalog_for_era,
+};
 use super::tool_handlers::{
     handle_coding_shield_resolve_env, handle_coding_shield_seal_from_command, handle_tools_call,
 };
@@ -34,6 +36,23 @@ impl McpEraAdapter {
     /// 是否为无状态纪元 `2026-07-28` 请求（从每笔请求 `_meta.protocolVersion` 判定）。
     pub fn is_stateless_request(params: &Value) -> bool {
         Self::request_protocol_version(params) == Some(MCP_PROTOCOL_VERSION)
+    }
+
+    /// WO-AG-01 · 有效纪元解析：显式 `_meta.protocolVersion` 优先，其次会话协商/绑定版本。
+    pub fn resolve_effective_version<'a>(
+        session_version: Option<&'a str>,
+        params: &'a Value,
+    ) -> Option<&'a str> {
+        Self::request_protocol_version(params).or(session_version)
+    }
+
+    /// 现代 `2026-07-28` 纪元语义（默认隐藏弃用工具 + 成功结果 `resultType: "complete"`）；
+    /// 版本未知时默认按现代纪元 Fail-Closed。
+    pub fn is_modern_era(session_version: Option<&str>, params: &Value) -> bool {
+        match Self::resolve_effective_version(session_version, params) {
+            Some(version) => version == MCP_PROTOCOL_VERSION,
+            None => true,
+        }
     }
 
     pub fn request_client_id(params: &Value) -> Option<&str> {
@@ -92,6 +111,9 @@ impl McpEraAdapter {
                     client_id: cid.to_string(),
                     client_name,
                     profile,
+                    negotiated_protocol_version: Some(Self::negotiate_initialize_version(
+                        Self::request_protocol_version(params),
+                    )),
                 });
                 return Ok(());
             }
@@ -460,6 +482,7 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                         client_id: client_id.trim().to_string(),
                         client_name: client_name.clone(),
                         profile,
+                        negotiated_protocol_version: Some(negotiated_version),
                     });
                     jsonrpc_ok(
                         id,
@@ -674,12 +697,52 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                 );
             };
             let effective_profile = effective_client_profile(client.profile, active_profile);
-            let mut catalog = mcp_tools_catalog(effective_profile);
+            let include_deprecated = params.get("include_deprecated").and_then(Value::as_bool)
+                == Some(true)
+                || params
+                    .get("_meta")
+                    .and_then(|meta| meta.get("includeDeprecated"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+            let hide_deprecated =
+                McpEraAdapter::is_modern_era(client.negotiated_protocol_version, &params)
+                    && !include_deprecated;
+            let mut catalog = mcp_tools_catalog_for_era(effective_profile, hide_deprecated);
             // SEP-2549：工具目录随响应携带 `_meta.cache`，降低宿主重复拉取的 Token 税。
             catalog["_meta"] = mcp_cache_meta(MCP_TOOLS_LIST_CACHE_TTL_MS);
             jsonrpc_ok(id, catalog)
         }
-        "tools/call" => handle_tools_call(manager, provider, session_client, id, params, now_ms),
+        "tools/call" => {
+            let modern = McpEraAdapter::is_modern_era(
+                session_client
+                    .as_ref()
+                    .and_then(|client| client.negotiated_protocol_version),
+                &params,
+            );
+            let notice = params
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(deprecation_notice);
+            let mut response =
+                handle_tools_call(manager, provider, session_client, id, params, now_ms);
+            if modern {
+                if let Some(result) = response.get_mut("result").and_then(Value::as_object_mut) {
+                    // SEP-2322 MRTR：input_required 澄清结果不是完成结果，禁止标注 resultType。
+                    let is_mrtr = result.get("status").and_then(Value::as_str)
+                        == Some("input_required");
+                    if !is_mrtr && !result.contains_key("resultType") {
+                        result.insert(
+                            "resultType".to_string(),
+                            Value::String("complete".to_string()),
+                        );
+                    }
+                    if let Some(notice) = notice {
+                        result.insert("deprecationNotice".to_string(), Value::String(notice));
+                    }
+                }
+            }
+            response
+        }
         "coding_shield/resolve_env" => {
             handle_coding_shield_resolve_env(manager, provider, session_client, id, params, now_ms)
         }

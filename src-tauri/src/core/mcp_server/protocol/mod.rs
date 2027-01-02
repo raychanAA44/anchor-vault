@@ -45,6 +45,12 @@ use crate::ipc::{
 use crate::local_engine::airlock;
 use crate::runtime::VaultRuntime;
 
+#[cfg(test)]
+pub(crate) use catalog::{
+    is_tool_allowed_for_profile, mcp_tools_catalog, mcp_tools_catalog_for_era, tool_metadata,
+    MCP_TOOL_METADATA,
+};
+
 pub const MAX_MCP_FRAME_BYTES: usize = 128 * 1024;
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
 pub const MCP_COMPAT_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -56,12 +62,12 @@ pub const MCP_RESOURCE_READ_CACHE_TTL_MS: u64 = 60_000;
 /// SEP-2322 MRTR 澄清令牌默认有效期（毫秒）。
 pub const MCP_MRTR_TTL_MS: i64 = 300_000;
 
-/// SEP-2549 · 构造 `_meta.cache` 提示对象：`{ ttlMs, cacheScope: "session" }`。
+/// SEP-2549 · 构造 `_meta.cache` 提示对象：`{ ttlMs, cacheScope: "private" }`（按客户端私有，非跨会话共享）。
 pub fn mcp_cache_meta(ttl_ms: u64) -> Value {
     json!({
         "cache": {
             "ttlMs": ttl_ms,
-            "cacheScope": "session"
+            "cacheScope": "private"
         }
     })
 }
@@ -140,6 +146,8 @@ pub struct AuthenticatedMcpClient {
     pub client_id: String,
     pub client_name: String,
     pub profile: McpClientProfile,
+    /// WO-AG-01 · 会话协商/绑定的协议纪元（`initialize` 协商结果或无状态逐请求绑定版本）。
+    pub negotiated_protocol_version: Option<&'static str>,
 }
 
 pub trait McpVaultProvider {

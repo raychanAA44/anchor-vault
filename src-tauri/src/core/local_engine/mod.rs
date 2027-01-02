@@ -2873,18 +2873,143 @@ fn build_safe_vault_context_summary(session: &VaultSession) -> String {
     )
 }
 
-pub fn run_console_command(
-    session: &mut VaultSession,
-    request: &ConsoleRunRequest,
-) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
-    run_console_command_with_ollama_port(session, request, ollama::DEFAULT_OLLAMA_PORT)
+/// 控制台默认本地模型端口（tracing / 生产命令层统一走此常量）。
+pub(crate) const DEFAULT_OLLAMA_PORT: u16 = ollama::DEFAULT_OLLAMA_PORT;
+
+/// WO-AG-01 P0-3：控制台三段式「阶段 1（短持锁预备）」产物。
+/// `Ready` 为确定性响应（阶段 2/3 直通、零网络）；`Provider` / `Ollama` 仅携带
+/// 锁外执行所需的脱敏载荷与元数据，正式 AI 推理 HTTP 一律在阶段 2 锁外发起。
+pub(crate) enum ConsoleTurnPlan {
+    Ready(ConsoleRunResponse),
+    Provider {
+        prepared: crate::core::ai_provider::PreparedAiInvocation,
+        prompt: String,
+        probe_status: OllamaProbeStatus,
+        preview: String,
+        redacted_count: u32,
+        now_ms: i64,
+        route_note: Option<String>,
+    },
+    Ollama {
+        ollama_port: u16,
+        safe_ctx: String,
+        prompt: String,
+        active_otps: Vec<zeroize::Zeroizing<String>>,
+        probe_status: OllamaProbeStatus,
+        preview: String,
+        redacted_count: u32,
+        now_ms: i64,
+        route_note: Option<String>,
+    },
 }
 
-pub(crate) fn run_console_command_with_ollama_port(
+/// WO-AG-01 P0-3：控制台三段式「阶段 2（锁外执行）」产物，不触碰 `VaultSession`。
+pub(crate) enum ExecutedConsoleTurn {
+    Ready(ConsoleRunResponse),
+    Provider {
+        executed: crate::core::ai_provider::ExecutedAiInvocation,
+        prompt: String,
+        probe_status: OllamaProbeStatus,
+        preview: String,
+        redacted_count: u32,
+        now_ms: i64,
+        route_note: Option<String>,
+    },
+    Ollama {
+        chat: ollama::OllamaChatResult,
+        probe_status: OllamaProbeStatus,
+        preview: String,
+        redacted_count: u32,
+        now_ms: i64,
+        prompt: String,
+        route_note: Option<String>,
+    },
+}
+
+/// P0-4：`route_mode` 本地零出境模式判定（前端 `airgapMode="local"`，兼容历史别名）。
+fn route_mode_is_local_zero_egress(route_mode: Option<&str>) -> bool {
+    matches!(
+        route_mode
+            .map(|mode| mode.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "local"
+                | "local_only"
+                | "local-only"
+                | "zero_outbound"
+                | "offline"
+                | "local_rules"
+                | "local-zero-egress"
+                | "local_zero_egress"
+        )
+    )
+}
+
+fn prepend_route_note(response: &mut ConsoleRunResponse, route_note: Option<&str>) {
+    if let Some(note) = route_note {
+        response.trace_steps.insert(0, note.to_string());
+    }
+}
+
+/// 确定性尾链（歧义 → HitlGuided；否则 → TemplateFallback）。
+/// 阶段 1（Ollama 探活离线）与阶段 3（阶段 2 推理失败回落）共用，响应格式与原实现一致。
+fn console_deterministic_tail(
+    probe_status: OllamaProbeStatus,
+    prompt: &str,
+    preview: String,
+    redacted_count: u32,
+) -> ConsoleRunResponse {
+    let ambiguous = ["不确定", "怎么办", "maybe", "unclear", "?"]
+        .iter()
+        .any(|needle| prompt.to_lowercase().contains(needle));
+    if ambiguous {
+        return ConsoleRunResponse {
+            schema_version: "v1".to_string(),
+            action: ConsoleActionKind::Unknown,
+            degrade_tier: ConsoleDegradeTier::HitlGuided,
+            ollama_status: probe_status,
+            redacted_count,
+            airgap_payload_preview: preview,
+            trace_steps: vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={redacted_count}"),
+                "03 HITL 目标不明确".to_string(),
+            ],
+            summary: "请补充目标平台、分组与期望动作（注册预填 / 预检 / 本地工具）".to_string(),
+            diffs: Vec::new(),
+            can_inject: false,
+        };
+    }
+
+    ConsoleRunResponse {
+        schema_version: "v1".to_string(),
+        action: ConsoleActionKind::PreflightGuidance,
+        degrade_tier: ConsoleDegradeTier::TemplateFallback,
+        ollama_status: probe_status,
+        redacted_count,
+        airgap_payload_preview: preview,
+        trace_steps: vec![
+            format!("01 PROBE ollama={probe_status:?}"),
+            format!("02 REDACT blocked={redacted_count}"),
+            "03 INTENT partial/unrecognized".to_string(),
+            "04 GUIDANCE 尝试使用 /audit /risk /history /mail-scan /ip /search 或明确注册目标"
+                .to_string(),
+        ],
+        summary: "未识别到可执行意图，已提供结构化预检清单指引".to_string(),
+        diffs: Vec::new(),
+        can_inject: false,
+    }
+}
+
+/// WO-AG-01 P0-3：控制台三段式「阶段 1（短持锁预备）」。
+/// 负责探活 / Airlock 脱敏 / 确定性工具与斜杠路由 / 默认 Provider 预备（含 P0-4 本地零出境硬阻断）。
+/// 不发起任何 AI 推理 HTTP、不写 `ai_sessions` 行。注：Ollama `/api/tags` 探活（<=220ms 预算）
+/// 仍在此阶段锁内执行（既定现状 / 已知残余风险，正式 `/api/chat` 与 Provider 推理均在阶段 2 锁外）。
+pub(crate) fn prepare_console_turn(
     session: &mut VaultSession,
     request: &ConsoleRunRequest,
     ollama_port: u16,
-) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
+) -> Result<ConsoleTurnPlan, crate::ipc::IpcError> {
     let probe = ollama::probe_ollama_port(ollama_port);
     let redacted =
         redact_payload_with_airlock(session, &request.prompt, request.current_slots.as_ref());
@@ -2893,7 +3018,7 @@ pub(crate) fn run_console_command_with_ollama_port(
     let prompt = request.prompt.trim();
 
     if prompt.is_empty() {
-        return Ok(ConsoleRunResponse {
+        return Ok(ConsoleTurnPlan::Ready(ConsoleRunResponse {
             schema_version: "v1".to_string(),
             action: ConsoleActionKind::Unknown,
             degrade_tier: ConsoleDegradeTier::Refused,
@@ -2907,11 +3032,11 @@ pub(crate) fn run_console_command_with_ollama_port(
             summary: "指令为空：请输入注册/预检/本地工具命令".to_string(),
             diffs: Vec::new(),
             can_inject: false,
-        });
+        }));
     }
 
     if let Some(refusal) = policy_refusal(prompt) {
-        return Ok(ConsoleRunResponse {
+        return Ok(ConsoleTurnPlan::Ready(ConsoleRunResponse {
             schema_version: "v1".to_string(),
             action: ConsoleActionKind::Unknown,
             degrade_tier: ConsoleDegradeTier::Refused,
@@ -2926,7 +3051,7 @@ pub(crate) fn run_console_command_with_ollama_port(
             summary: refusal,
             diffs: Vec::new(),
             can_inject: false,
-        });
+        }));
     }
 
     if let Some((kind, argument, action)) = local_query_intent(prompt) {
@@ -2958,7 +3083,7 @@ pub(crate) fn run_console_command_with_ollama_port(
             }
         }
         trace_steps.extend(tool.raw_lines.iter().take(12).cloned());
-        return Ok(ConsoleRunResponse {
+        return Ok(ConsoleTurnPlan::Ready(ConsoleRunResponse {
             schema_version: "v1".to_string(),
             action,
             degrade_tier: ConsoleDegradeTier::LocalRules,
@@ -2969,28 +3094,28 @@ pub(crate) fn run_console_command_with_ollama_port(
             summary: tool.summary,
             diffs: Vec::new(),
             can_inject: false,
-        });
+        }));
     }
 
     if let Some((ortho_cmd, ortho_arg)) = orthogonal_slash_intent(prompt) {
-        return Ok(handle_orthogonal_slash_command(
+        return Ok(ConsoleTurnPlan::Ready(handle_orthogonal_slash_command(
             session,
             ortho_cmd,
             ortho_arg.as_deref(),
             probe.status,
             preview,
             redacted_count,
-        ));
+        )));
     }
 
     if let Some(search_query) = inward_search_intent(prompt) {
-        return Ok(handle_inward_search_command(
+        return Ok(ConsoleTurnPlan::Ready(handle_inward_search_command(
             session,
             &search_query,
             probe.status,
             preview,
             redacted_count,
-        ));
+        )));
     }
 
     if prefill_intent(prompt) || request.target_platform_name.is_some() {
@@ -3002,64 +3127,248 @@ pub(crate) fn run_console_command_with_ollama_port(
             &preview,
             redacted_count,
             platform,
-        );
+        )
+        .map(ConsoleTurnPlan::Ready);
     }
 
-    // 自然语言 Agent 推理（Wave R4-8）：
-    // 1) 优先路由至已启用的默认 AI Provider（支持 L1 本地回环 / L2 外接 BYOK + Airlock 双向脱敏 + 预算护栏 + 持久化脱敏会话与 Trace）；
-    // 2) 若无默认 Provider 或默认 Provider 暂时不可达，平滑降级至 127.0.0.1 Ollama 回环或确定性模板。
+    // 自然语言 Agent 推理（Wave R4-8 / WO-AG-01 P0-3 / P0-4）：
+    // 1) 阶段 1 只做路由决策 + 预备（不发起 AI 推理 HTTP、不写 ai_sessions 行）；
+    // 2) 默认 Provider 为 L2 云模型且 route_mode=local（本地零出境）时硬阻断，回退本机 Ollama / 确定性模板；
+    // 3) 其余情形保持原路由：默认 Provider → L1 Ollama 回环 → 确定性模板。
     let now_ms = now_millis();
+    let local_zero_egress = route_mode_is_local_zero_egress(request.route_mode.as_deref());
+    let mut route_note: Option<String> = None;
     if let Ok(Some(default_provider)) =
         crate::core::storage::sqlcipher::repo::ai_provider::get_default_ai_provider(&session.db)
     {
+        if local_zero_egress
+            && !crate::core::ai_provider::is_l1_loopback_provider(
+                default_provider.protocol,
+                &default_provider.base_url,
+            )
+        {
+            // P0-4：本地零出境模式下，非 L1 回环 Provider 一律不预备、不出网，仅留痕。
+            route_note = Some(format!(
+                "00 ROUTE local_zero_egress=1 blocked_cloud_provider={}",
+                default_provider.name
+            ));
+        } else {
+            if local_zero_egress {
+                route_note = Some(format!(
+                    "00 ROUTE local_zero_egress=1 allowed_local_provider={} tier=L1_LOOPBACK",
+                    default_provider.name
+                ));
+            }
+            let safe_ctx = build_safe_vault_context_summary(session);
+            // P0-3：阶段 1 只预备（不写 ai_sessions 行，session_id 留空），正式推理搬到锁外阶段 2。
+            match crate::core::ai_provider::prepare_provider_invocation(
+                session,
+                &default_provider,
+                &safe_ctx,
+                prompt,
+                None,
+                now_ms,
+            ) {
+                Ok(prepared) => {
+                    return Ok(ConsoleTurnPlan::Provider {
+                        prepared,
+                        prompt: prompt.to_string(),
+                        probe_status: probe.status,
+                        preview,
+                        redacted_count,
+                        now_ms,
+                        route_note,
+                    });
+                }
+                Err(err)
+                    if matches!(
+                        err.detail.as_deref(),
+                        Some("PRIVACY_MASK_BLOCKED")
+                            | Some("AI_DAILY_TOKEN_LIMIT_EXCEEDED")
+                            | Some("OLLAMA_CLOUD_MODEL_BLOCKED")
+                    ) =>
+                {
+                    let code_tag = err.detail.as_deref().unwrap_or("BLOCKED");
+                    let mut trace_steps = vec![
+                        format!(
+                            "01 PROVIDER name={} protocol={}",
+                            default_provider.name,
+                            default_provider.protocol.as_str()
+                        ),
+                        format!("02 GUARD blocked={code_tag}"),
+                    ];
+                    if let Some(note) = route_note.take() {
+                        trace_steps.insert(0, note);
+                    }
+                    return Ok(ConsoleTurnPlan::Ready(ConsoleRunResponse {
+                        schema_version: "v1".to_string(),
+                        action: ConsoleActionKind::PreflightGuidance,
+                        degrade_tier: ConsoleDegradeTier::Refused,
+                        ollama_status: probe.status,
+                        redacted_count,
+                        airgap_payload_preview: preview,
+                        trace_steps,
+                        summary: format!("[{code_tag}] {}", err.message),
+                        diffs: Vec::new(),
+                        can_inject: false,
+                    }));
+                }
+                Err(_) => {
+                    // 默认 Provider 预备阶段暂不可用（如凭据缺失/端点非法）：平滑回退至 L1 Ollama 回环或确定性模板。
+                }
+            }
+        }
+    } else if local_zero_egress {
+        route_note = Some("00 ROUTE local_zero_egress=1 blocked_cloud_provider=none".to_string());
+    }
+
+    // 自然语言本地 Agent 推理（阶段 2 锁外执行）：仅当 127.0.0.1 Ollama 探活在线时交给阶段 2 发起脱敏 /api/chat；
+    // 离线则由 console_deterministic_tail 在阶段 1 直接给出确定性提示。
+    if probe.status == OllamaProbeStatus::Online {
         let safe_ctx = build_safe_vault_context_summary(session);
-        let ai_sess_id =
-            crate::core::storage::sqlcipher::repo::ai_provider::create_or_touch_ai_session(
+        let active_otps = airlock::collect_active_mail_otps(session, now_ms);
+        return Ok(ConsoleTurnPlan::Ollama {
+            ollama_port,
+            safe_ctx,
+            prompt: prompt.to_string(),
+            active_otps,
+            probe_status: probe.status,
+            preview,
+            redacted_count,
+            now_ms,
+            route_note,
+        });
+    }
+
+    let mut response = console_deterministic_tail(probe.status, prompt, preview, redacted_count);
+    prepend_route_note(&mut response, route_note.as_deref());
+    Ok(ConsoleTurnPlan::Ready(response))
+}
+
+/// WO-AG-01 P0-3：控制台三段式「阶段 2（无锁后台执行）」。
+/// 只做实际推理 I/O（默认 Provider 协议请求 / 本地 Ollama /api/chat），不接触 `VaultSession` 与会话锁。
+pub(crate) fn execute_console_turn(plan: ConsoleTurnPlan) -> ExecutedConsoleTurn {
+    match plan {
+        ConsoleTurnPlan::Ready(response) => ExecutedConsoleTurn::Ready(response),
+        ConsoleTurnPlan::Provider {
+            prepared,
+            prompt,
+            probe_status,
+            preview,
+            redacted_count,
+            now_ms,
+            route_note,
+        } => {
+            let executed = crate::core::ai_provider::execute_prepared_invocation(prepared);
+            ExecutedConsoleTurn::Provider {
+                executed,
+                prompt,
+                probe_status,
+                preview,
+                redacted_count,
+                now_ms,
+                route_note,
+            }
+        }
+        ConsoleTurnPlan::Ollama {
+            ollama_port,
+            safe_ctx,
+            prompt,
+            active_otps,
+            probe_status,
+            preview,
+            redacted_count,
+            now_ms,
+            route_note,
+        } => {
+            let chat = ollama::chat_ollama_sanitized_on_port(
+                ollama_port,
+                &safe_ctx,
+                &prompt,
+                &active_otps,
+                &[] as &[&str],
+                None,
+            );
+            ExecutedConsoleTurn::Ollama {
+                chat,
+                probe_status,
+                preview,
+                redacted_count,
+                now_ms,
+                prompt,
+                route_note,
+            }
+        }
+    }
+}
+
+/// WO-AG-01 P0-3：控制台三段式「阶段 3（短持锁提交）」。
+/// 仅在调用方已通过 `with_session_epoch_checked` 核验 `session_epoch` 后调用；负责恢复
+/// `ai_sessions` / `ai_messages` / `ai_traces` 写入并组装与原同步路径一致的响应。
+/// 时间戳统一使用阶段 1 捕获并随 plan/executed 携带的 `now_ms`，保证各写入时间一致。
+pub(crate) fn finalize_console_turn(
+    session: &mut VaultSession,
+    executed: ExecutedConsoleTurn,
+) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
+    use crate::core::storage::sqlcipher::repo::ai_provider as repo_ai;
+    match executed {
+        ExecutedConsoleTurn::Ready(response) => Ok(response),
+        ExecutedConsoleTurn::Provider {
+            executed,
+            prompt,
+            probe_status,
+            preview,
+            redacted_count,
+            now_ms,
+            route_note,
+        } => {
+            let provider_id = executed.provider.id.clone();
+            let provider_name = executed.provider.name.clone();
+            let protocol = executed.provider.protocol.as_str();
+            let model_id = executed.provider.model_id.clone();
+            // 阶段 3 才创建/触碰 ai_sessions 行（阶段 1 不落库）；sid 回填进 executed 供 Trace 关联。
+            let sid = repo_ai::create_or_touch_ai_session(
                 &session.db,
                 None,
                 &preview,
-                Some(&default_provider.id),
-                Some(&default_provider.model_id),
+                Some(&provider_id),
+                Some(&model_id),
                 now_ms,
             )
             .ok();
-        match crate::core::ai_provider::invoke_provider_for_session(
-            session,
-            &default_provider,
-            &safe_ctx,
-            prompt,
-            ai_sess_id.as_deref(),
-            now_ms,
-        ) {
-            Ok(chat) => {
-                let total_redacted = redacted_count.max(chat.airlock_redacted_count);
-                if let Some(sid) = ai_sess_id.as_deref() {
-                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
-                        &session.db,
-                        sid,
-                        "user",
-                        &chat.sanitized_prompt,
-                        total_redacted,
-                        now_ms,
-                    );
-                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
-                        &session.db,
-                        sid,
-                        "assistant",
-                        &chat.text,
-                        0,
-                        now_ms + 1,
-                    );
-                }
-                let mut trace_steps = vec![
-                    format!(
+            let mut executed = executed;
+            executed.session_id = sid.clone();
+            match crate::core::ai_provider::finalize_ai_invocation(session, executed, now_ms) {
+                Ok(chat) => {
+                    let total_redacted = redacted_count.max(chat.airlock_redacted_count);
+                    if let Some(sid) = sid.as_deref() {
+                        let _ = repo_ai::append_sanitized_ai_message(
+                            &session.db,
+                            sid,
+                            "user",
+                            &chat.sanitized_prompt,
+                            total_redacted,
+                            now_ms,
+                        );
+                        let _ = repo_ai::append_sanitized_ai_message(
+                            &session.db,
+                            sid,
+                            "assistant",
+                            &chat.text,
+                            0,
+                            now_ms + 1,
+                        );
+                    }
+                    let mut trace_steps = Vec::new();
+                    if let Some(note) = route_note.as_deref() {
+                        trace_steps.push(note.to_string());
+                    }
+                    trace_steps.push(format!(
                         "01 PROVIDER name={} protocol={} tier={}",
-                        default_provider.name,
-                        default_provider.protocol.as_str(),
-                        chat.route_tier
-                    ),
-                    format!("02 REDACT blocked={total_redacted}"),
-                    format!(
+                        provider_name, protocol, chat.route_tier
+                    ));
+                    trace_steps.push(format!("02 REDACT blocked={total_redacted}"));
+                    trace_steps.push(format!(
                         "03 INFER model={} latency={}ms tokens={}({}+{}) cred_fp={}",
                         chat.model_id,
                         chat.latency_ms,
@@ -3067,193 +3376,154 @@ pub(crate) fn run_console_command_with_ollama_port(
                         chat.prompt_tokens,
                         chat.completion_tokens,
                         chat.cred_sha256_prefix.as_deref().unwrap_or("none")
-                    ),
-                ];
-                for line in chat.text.lines().filter(|l| !l.trim().is_empty()).take(10) {
-                    trace_steps.push(format!("04 REPLY {}", line.trim()));
-                }
-                return Ok(ConsoleRunResponse {
-                    schema_version: "v1".to_string(),
-                    action: ConsoleActionKind::PreflightGuidance,
-                    degrade_tier: ConsoleDegradeTier::LocalRules,
-                    ollama_status: probe.status,
-                    redacted_count: total_redacted,
-                    airgap_payload_preview: preview,
-                    trace_steps,
-                    summary: format!(
-                        "[{} · {} · Airlock 脱敏 {total_redacted} 处] {}",
-                        default_provider.name, chat.model_id, chat.text
-                    ),
-                    diffs: Vec::new(),
-                    can_inject: false,
-                });
-            }
-            Err(err)
-                if matches!(
-                    err.detail.as_deref(),
-                    Some("PRIVACY_MASK_BLOCKED")
-                        | Some("AI_DAILY_TOKEN_LIMIT_EXCEEDED")
-                        | Some("OLLAMA_CLOUD_MODEL_BLOCKED")
-                ) =>
-            {
-                let code_tag = err.detail.as_deref().unwrap_or("BLOCKED");
-                return Ok(ConsoleRunResponse {
-                    schema_version: "v1".to_string(),
-                    action: ConsoleActionKind::PreflightGuidance,
-                    degrade_tier: ConsoleDegradeTier::Refused,
-                    ollama_status: probe.status,
-                    redacted_count,
-                    airgap_payload_preview: preview,
-                    trace_steps: vec![
-                        format!(
-                            "01 PROVIDER name={} protocol={}",
-                            default_provider.name,
-                            default_provider.protocol.as_str()
+                    ));
+                    for line in chat.text.lines().filter(|l| !l.trim().is_empty()).take(10) {
+                        trace_steps.push(format!("04 REPLY {}", line.trim()));
+                    }
+                    Ok(ConsoleRunResponse {
+                        schema_version: "v1".to_string(),
+                        action: ConsoleActionKind::PreflightGuidance,
+                        degrade_tier: ConsoleDegradeTier::LocalRules,
+                        ollama_status: probe_status,
+                        redacted_count: total_redacted,
+                        airgap_payload_preview: preview,
+                        trace_steps,
+                        summary: format!(
+                            "[{} · {} · Airlock 脱敏 {total_redacted} 处] {}",
+                            provider_name, chat.model_id, chat.text
                         ),
-                        format!("02 GUARD blocked={code_tag}"),
-                    ],
-                    summary: format!("[{code_tag}] {}", err.message),
-                    diffs: Vec::new(),
-                    can_inject: false,
-                });
-            }
-            Err(_) => {
-                // 默认 Provider 暂时不可达时平滑回退至 L1 Ollama 回环或确定性模板。
+                        diffs: Vec::new(),
+                        can_inject: false,
+                    })
+                }
+                Err(err) => {
+                    // Provider 推理失败（网络/解析/鉴权）：优雅降级至确定性尾链并留痕。
+                    let mut response =
+                        console_deterministic_tail(probe_status, &prompt, preview, redacted_count);
+                    prepend_route_note(&mut response, route_note.as_deref());
+                    response
+                        .trace_steps
+                        .push(format!("05 PROVIDER_FALLBACK error={}", err.message));
+                    Ok(response)
+                }
             }
         }
-    }
-
-    // 自然语言本地 Agent 推理：仅当 127.0.0.1 Ollama 在线时发起脱敏 /api/chat；离线平滑回退既有确定性提示。
-    if probe.status == OllamaProbeStatus::Online {
-        let safe_ctx = build_safe_vault_context_summary(session);
-        let active_otps = airlock::collect_active_mail_otps(session, now_ms);
-        let chat = ollama::chat_ollama_sanitized_on_port(
-            ollama_port,
-            &safe_ctx,
+        ExecutedConsoleTurn::Ollama {
+            chat,
+            probe_status,
+            preview,
+            redacted_count,
+            now_ms,
             prompt,
-            &active_otps,
-            &[] as &[&str],
-            None,
-        );
-        if chat.online {
-            if let Some(reply) = chat.reply {
-                let model_label = chat.model.as_deref().unwrap_or("ollama-local");
-                let total_redacted = redacted_count.max(chat.redacted_count);
-                if let Ok(sid) =
-                    crate::core::storage::sqlcipher::repo::ai_provider::create_or_touch_ai_session(
+            route_note,
+        } => {
+            if chat.online {
+                if let Some(reply) = chat.reply.as_deref() {
+                    let model_label = chat.model.as_deref().unwrap_or("ollama-local");
+                    let total_redacted = redacted_count.max(chat.redacted_count);
+                    if let Ok(sid) = repo_ai::create_or_touch_ai_session(
                         &session.db,
                         None,
                         &preview,
                         None,
                         Some(model_label),
                         now_ms,
-                    )
-                {
-                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
-                        &session.db,
-                        &sid,
-                        "user",
-                        &preview,
-                        total_redacted,
-                        now_ms,
-                    );
-                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
-                        &session.db,
-                        &sid,
-                        "assistant",
-                        &reply,
-                        0,
-                        now_ms + 1,
-                    );
-                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::insert_ai_trace(
-                        &session.db,
-                        &crate::core::storage::sqlcipher::repo::ai_provider::NewAiTrace {
-                            session_id: Some(&sid),
-                            provider_id: None,
-                            protocol: "ollama_native",
-                            model_id: model_label,
-                            route_tier: "L1_LOOPBACK",
-                            outcome: "ok",
-                            prompt_tokens: 0,
-                            completion_tokens: 0,
-                            total_tokens: 0,
-                            latency_ms: chat.latency_ms,
-                            cred_sha256_prefix: None,
-                            airlock_redacted_count: total_redacted,
-                            detail: "L1 Ollama 回环推理完成",
-                            created_at: now_ms,
-                        },
-                    );
-                }
-                let mut trace_steps = vec![
-                    format!("01 PROBE ollama={:?}", probe.status),
-                    format!("02 REDACT blocked={total_redacted}"),
-                    format!(
+                    ) {
+                        let _ = repo_ai::append_sanitized_ai_message(
+                            &session.db,
+                            &sid,
+                            "user",
+                            &preview,
+                            total_redacted,
+                            now_ms,
+                        );
+                        let _ = repo_ai::append_sanitized_ai_message(
+                            &session.db,
+                            &sid,
+                            "assistant",
+                            reply,
+                            0,
+                            now_ms + 1,
+                        );
+                        let _ = repo_ai::insert_ai_trace(
+                            &session.db,
+                            &repo_ai::NewAiTrace {
+                                session_id: Some(&sid),
+                                provider_id: None,
+                                protocol: "ollama_native",
+                                model_id: model_label,
+                                route_tier: "L1_LOOPBACK",
+                                outcome: "ok",
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                total_tokens: 0,
+                                latency_ms: chat.latency_ms,
+                                cred_sha256_prefix: None,
+                                airlock_redacted_count: total_redacted,
+                                detail: "L1 Ollama 回环推理完成",
+                                created_at: now_ms,
+                            },
+                        );
+                    }
+                    let mut trace_steps = Vec::new();
+                    if let Some(note) = route_note.as_deref() {
+                        trace_steps.push(note.to_string());
+                    }
+                    trace_steps.push(format!("01 PROBE ollama={probe_status:?}"));
+                    trace_steps.push(format!("02 REDACT blocked={total_redacted}"));
+                    trace_steps.push(format!(
                         "03 OLLAMA model={} latency={}ms airlock_redacted={}",
                         model_label, chat.latency_ms, total_redacted
-                    ),
-                ];
-                for line in reply.lines().filter(|l| !l.trim().is_empty()).take(10) {
-                    trace_steps.push(format!("04 REPLY {}", line.trim()));
+                    ));
+                    for line in reply.lines().filter(|l| !l.trim().is_empty()).take(10) {
+                        trace_steps.push(format!("04 REPLY {}", line.trim()));
+                    }
+                    return Ok(ConsoleRunResponse {
+                        schema_version: "v1".to_string(),
+                        action: ConsoleActionKind::PreflightGuidance,
+                        degrade_tier: ConsoleDegradeTier::LocalRules,
+                        ollama_status: probe_status,
+                        redacted_count: total_redacted,
+                        airgap_payload_preview: preview,
+                        trace_steps,
+                        summary: format!(
+                            "[本地模型 {model_label} · Airlock 脱敏 {total_redacted} 处] {reply}"
+                        ),
+                        diffs: Vec::new(),
+                        can_inject: false,
+                    });
                 }
-                return Ok(ConsoleRunResponse {
-                    schema_version: "v1".to_string(),
-                    action: ConsoleActionKind::PreflightGuidance,
-                    degrade_tier: ConsoleDegradeTier::LocalRules,
-                    ollama_status: probe.status,
-                    redacted_count: total_redacted,
-                    airgap_payload_preview: preview,
-                    trace_steps,
-                    summary: format!(
-                        "[本地模型 {model_label} · Airlock 脱敏 {total_redacted} 处] {reply}"
-                    ),
-                    diffs: Vec::new(),
-                    can_inject: false,
-                });
             }
+            let mut response =
+                console_deterministic_tail(probe_status, &prompt, preview, redacted_count);
+            prepend_route_note(&mut response, route_note.as_deref());
+            Ok(response)
         }
     }
+}
 
-    let ambiguous = ["不确定", "怎么办", "maybe", "unclear", "?"]
-        .iter()
-        .any(|needle| prompt.to_lowercase().contains(needle));
-    if ambiguous {
-        return Ok(ConsoleRunResponse {
-            schema_version: "v1".to_string(),
-            action: ConsoleActionKind::Unknown,
-            degrade_tier: ConsoleDegradeTier::HitlGuided,
-            ollama_status: probe.status,
-            redacted_count,
-            airgap_payload_preview: preview,
-            trace_steps: vec![
-                format!("01 PROBE ollama={:?}", probe.status),
-                format!("02 REDACT blocked={redacted_count}"),
-                "03 HITL 目标不明确".to_string(),
-            ],
-            summary: "请补充目标平台、分组与期望动作（注册预填 / 预检 / 本地工具）".to_string(),
-            diffs: Vec::new(),
-            can_inject: false,
-        });
-    }
+/// 仅测试用同步兼容入口（prepare → execute → finalize 串联）；生产路径必须走命令层三段式，
+/// `#[cfg(test)]` 门禁保证正式产物无法在持锁状态下直接调用本函数。
+#[cfg(test)]
+pub fn run_console_command(
+    session: &mut VaultSession,
+    request: &ConsoleRunRequest,
+) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
+    run_console_command_with_ollama_port(session, request, ollama::DEFAULT_OLLAMA_PORT)
+}
 
-    Ok(ConsoleRunResponse {
-        schema_version: "v1".to_string(),
-        action: ConsoleActionKind::PreflightGuidance,
-        degrade_tier: ConsoleDegradeTier::TemplateFallback,
-        ollama_status: probe.status,
-        redacted_count,
-        airgap_payload_preview: preview,
-        trace_steps: vec![
-            format!("01 PROBE ollama={:?}", probe.status),
-            format!("02 REDACT blocked={redacted_count}"),
-            "03 INTENT partial/unrecognized".to_string(),
-            "04 GUIDANCE 尝试使用 /audit /risk /history /mail-scan /ip /search 或明确注册目标"
-                .to_string(),
-        ],
-        summary: "未识别到可执行意图，已提供结构化预检清单指引".to_string(),
-        diffs: Vec::new(),
-        can_inject: false,
-    })
+/// 仅测试用：可注入 Ollama 端口的同步兼容入口（同样经阶段化构建块，共享 P0-4 本地路由语义）。
+#[cfg(test)]
+pub(crate) fn run_console_command_with_ollama_port(
+    session: &mut VaultSession,
+    request: &ConsoleRunRequest,
+    ollama_port: u16,
+) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
+    let executed = match prepare_console_turn(session, request, ollama_port)? {
+        ConsoleTurnPlan::Ready(response) => return Ok(response),
+        plan => execute_console_turn(plan),
+    };
+    finalize_console_turn(session, executed)
 }
 
 // ---------------------------------------------------------------------------

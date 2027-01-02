@@ -735,9 +735,11 @@ fn multi_client_lease_isolation_three_profiles_resources_prompts_and_self_healin
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         now_ms,
     );
-    assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 8);
-    assert_eq!(dev_list["result"]["tools"].as_array().unwrap().len(), 18);
-    assert_eq!(adm_list["result"]["tools"].as_array().unwrap().len(), 19);
+    // WO-AG-01：initialize 未声明旧版本 ⇒ 协商为 2026-07-28 现代纪元，tools/list 默认隐藏 5 个弃用旧工具，
+    // 单源目录投影（含 payment.spend_request）扣除弃用后的可见配额为 5 / 14 / 15。
+    assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(dev_list["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(adm_list["result"]["tools"].as_array().unwrap().len(), 15);
 
     // DevBlindExec blocked from session.register -> structured self-healing error payload
     let dev_reg_err = handle_mcp_jsonrpc_line(

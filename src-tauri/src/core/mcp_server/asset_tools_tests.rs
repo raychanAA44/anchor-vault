@@ -4,7 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::params;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::core::entities::{
     Actor, EntityAttributes, EntityType, PlatformAccountAttributes, PlatformAccountStatus,
@@ -15,7 +15,9 @@ use crate::core::mcp_server::asset_tools::{
     vault_compile, vault_query, vault_query_scoped, vault_scan, vault_stage,
 };
 use crate::core::mcp_server::protocol::{
-    handle_mcp_jsonrpc_line, McpVaultProvider, VaultRuntimeMcpProvider,
+    handle_mcp_jsonrpc_line, is_tool_allowed_for_profile, mcp_tools_catalog,
+    mcp_tools_catalog_for_era, tool_metadata, McpVaultProvider, VaultRuntimeMcpProvider,
+    MCP_TOOL_METADATA,
 };
 use crate::core::mcp_server::{McpHostManager, McpSessionBoundary};
 use crate::core::storage::keys::VaultKeys;
@@ -579,11 +581,16 @@ fn tools_list_exposes_all_orthogonal_tools_with_annotations_per_profile() {
         .add_whitelisted_client_with_profile("adm", "ADM", McpClientProfile::AdminCurator, ts)
         .unwrap();
 
-    for (cid, tok, expected_count) in [
-        ("ro", ro_tok.as_str(), 8usize),
-        ("dev", dev_tok.as_str(), 18usize),
-        ("adm", adm_tok.as_str(), 19usize),
+    for (cid, tok, profile) in [
+        ("ro", ro_tok.as_str(), McpClientProfile::ReadonlyAudit),
+        ("dev", dev_tok.as_str(), McpClientProfile::DevBlindExec),
+        ("adm", adm_tok.as_str(), McpClientProfile::AdminCurator),
     ] {
+        // WO-AG-01 · 单源契约：legacy 兼容纪元（2025-11-25）完整目录计数直接由元数据表派生。
+        let expected_count = MCP_TOOL_METADATA
+            .iter()
+            .filter(|meta| is_tool_allowed_for_profile(meta.name, profile))
+            .count();
         let mut sess = None;
         let init = handle_mcp_jsonrpc_line(
             &mgr,
@@ -593,7 +600,11 @@ fn tools_list_exposes_all_orthogonal_tools_with_annotations_per_profile() {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
-                "params": { "client_id": cid, "handshake_token": tok }
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "client_id": cid,
+                    "handshake_token": tok
+                }
             })
             .to_string(),
             ts,
@@ -609,7 +620,35 @@ fn tools_list_exposes_all_orthogonal_tools_with_annotations_per_profile() {
         );
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), expected_count, "profile={cid}");
+        let full_names: std::collections::BTreeSet<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let allowed_names: std::collections::BTreeSet<&str> = MCP_TOOL_METADATA
+            .iter()
+            .filter(|meta| is_tool_allowed_for_profile(meta.name, profile))
+            .map(|meta| meta.name)
+            .collect();
+        assert_eq!(
+            full_names, allowed_names,
+            "legacy full projection must equal metadata allowed set for {cid}"
+        );
         for t in tools {
+            let name = t["name"].as_str().unwrap();
+            let meta = tool_metadata(name).expect("catalog tool must exist in metadata table");
+            let description = t["description"].as_str().unwrap_or_default();
+            match meta.deprecated_replacement {
+                Some(replacement) => assert!(
+                    description.ends_with(&format!(
+                        " [DEPRECATED; removal >= 12 months; use {replacement}]"
+                    )),
+                    "deprecated suffix missing for {name}: {description}"
+                ),
+                None => assert!(
+                    !description.contains("[DEPRECATED"),
+                    "unexpected deprecation suffix for {name}"
+                ),
+            }
             let ann = &t["annotations"];
             assert!(ann["title"].is_string());
             assert!(ann["readOnlyHint"].is_boolean());
@@ -804,4 +843,449 @@ fn env_bindings_summary_scoped_filters_profile_before_limit() {
     let unscoped = env_bindings_summary_scoped(&t.db, None).expect("unscoped bindings");
     assert_eq!(unscoped["count"], 200, "legacy LIMIT 200 behavior");
     assert!(!unscoped.to_string().contains("Work Binding"));
+}
+
+fn find_catalog_tool<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+    tools
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("catalog missing tool {name}"))
+}
+
+const DEPRECATED_LEGACY_V1_TOOLS: [&str; 5] = [
+    "vault.list_entities_summary",
+    "vault.get_entity_metadata",
+    "vault.check_risk_propagation",
+    "vault.propose_change",
+    "vault.request_blind_handle",
+];
+
+#[test]
+fn wo_ag_01_catalog_single_source_of_truth_matches_metadata_for_every_profile() {
+    assert_eq!(MCP_TOOL_METADATA.len(), 20, "metadata table must cover all 20 tools");
+    let unique_meta: std::collections::BTreeSet<&str> =
+        MCP_TOOL_METADATA.iter().map(|m| m.name).collect();
+    assert_eq!(unique_meta.len(), 20, "metadata tool names must be unique");
+    let deprecated: Vec<&str> = MCP_TOOL_METADATA
+        .iter()
+        .filter(|m| m.deprecated_replacement.is_some())
+        .map(|m| m.name)
+        .collect();
+    assert_eq!(deprecated, DEPRECATED_LEGACY_V1_TOOLS.to_vec());
+    for meta in MCP_TOOL_METADATA {
+        assert_eq!(
+            meta.hidden_in_2026_07_28,
+            meta.deprecated_replacement.is_some(),
+            "hidden flag follows deprecation for {}",
+            meta.name
+        );
+    }
+    assert!(tool_metadata("vault.browser_autofill").is_some());
+    assert!(tool_metadata("vault.not_a_tool").is_none());
+    assert!(!is_tool_allowed_for_profile("vault.not_a_tool", McpClientProfile::AdminCurator));
+
+    let mut counts = Vec::new();
+    for profile in [
+        McpClientProfile::ReadonlyAudit,
+        McpClientProfile::DevBlindExec,
+        McpClientProfile::AdminCurator,
+    ] {
+        let expected_names: std::collections::BTreeSet<&str> = MCP_TOOL_METADATA
+            .iter()
+            .filter(|meta| is_tool_allowed_for_profile(meta.name, profile))
+            .map(|meta| meta.name)
+            .collect();
+        let full = mcp_tools_catalog(profile);
+        let tools = full["tools"].as_array().expect("tools array");
+        let mut names = Vec::new();
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool name");
+            names.push(name);
+            let meta = tool_metadata(name).expect("every projected tool must exist in metadata table");
+            let description = tool["description"].as_str().unwrap_or_default();
+            match meta.deprecated_replacement {
+                Some(replacement) => {
+                    assert!(
+                        description.contains("[DEPRECATED; removal >= 12 months; use "),
+                        "missing deprecation marker for {name}: {description}"
+                    );
+                    assert!(
+                        description.ends_with(&format!(
+                            "[DEPRECATED; removal >= 12 months; use {replacement}]"
+                        )),
+                        "deprecation suffix mismatch for {name}: {description}"
+                    );
+                }
+                None => assert!(
+                    !description.contains("[DEPRECATED"),
+                    "non-deprecated {name} must not carry a deprecation marker"
+                ),
+            }
+        }
+        let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len(), "duplicate tool names for {profile:?}: {names:?}");
+        assert_eq!(
+            unique, expected_names,
+            "catalog projection must equal metadata allowed set for {profile:?}"
+        );
+
+        let modern = mcp_tools_catalog_for_era(profile, true);
+        let modern_names: std::collections::BTreeSet<&str> = modern["tools"]
+            .as_array()
+            .expect("modern tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let expected_modern: std::collections::BTreeSet<&str> = MCP_TOOL_METADATA
+            .iter()
+            .filter(|meta| {
+                is_tool_allowed_for_profile(meta.name, profile) && !meta.hidden_in_2026_07_28
+            })
+            .map(|meta| meta.name)
+            .collect();
+        assert_eq!(modern_names, expected_modern, "modern projection mismatch for {profile:?}");
+        for old in DEPRECATED_LEGACY_V1_TOOLS {
+            assert!(!modern_names.contains(old), "modern catalog must hide {old} for {profile:?}");
+        }
+        let legacy = mcp_tools_catalog_for_era(profile, false);
+        assert_eq!(legacy, full, "legacy projection equals full catalog for {profile:?}");
+        counts.push((profile, names.len(), modern_names.len()));
+    }
+    assert_eq!(
+        counts,
+        vec![
+            (McpClientProfile::ReadonlyAudit, 8usize, 5usize),
+            (McpClientProfile::DevBlindExec, 19usize, 14usize),
+            (McpClientProfile::AdminCurator, 20usize, 15usize),
+        ],
+        "legacy/full -> 2026-07-28 counts per profile"
+    );
+
+    // 单源描述/枚举：Admin 完整目录覆盖全部 20 工具，以下字段必须与新契约一致。
+    let admin = mcp_tools_catalog(McpClientProfile::AdminCurator);
+    let admin_tools = admin["tools"].as_array().expect("admin tools");
+    let query_enum: Vec<&str> = find_catalog_tool(admin_tools, "vault.query")
+        ["inputSchema"]["properties"]["mode"]["enum"]
+        .as_array()
+        .expect("vault.query mode enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for value in ["overview", "env_bindings", "risk_propagation"] {
+        assert!(query_enum.contains(&value), "vault.query mode enum missing {value}: {query_enum:?}");
+    }
+    let compile_enum: Vec<&str> = find_catalog_tool(admin_tools, "vault.compile")
+        ["inputSchema"]["properties"]["target"]["enum"]
+        .as_array()
+        .expect("vault.compile target enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(compile_enum.contains(&"agents_md"), "vault.compile target enum missing agents_md");
+    let payment = find_catalog_tool(admin_tools, "payment.spend_request");
+    assert!(
+        payment["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("消费事前限额审批与非敏授权回执/待核销账单草稿（不含自动支付或自动填卡执行）"),
+        "payment.spend_request description must carry the non-execution boundary"
+    );
+    // vault.browser_autofill 仍保留：DevBlindExec 与 AdminCurator 目录均投影。
+    for profile in [McpClientProfile::DevBlindExec, McpClientProfile::AdminCurator] {
+        let catalog = mcp_tools_catalog(profile);
+        let tools = catalog["tools"].as_array().unwrap();
+        let _ = find_catalog_tool(tools, "vault.browser_autofill");
+        let _ = find_catalog_tool(tools, "payment.spend_request");
+    }
+    let readonly_catalog = mcp_tools_catalog(McpClientProfile::ReadonlyAudit);
+    let readonly_tools = readonly_catalog["tools"].as_array().unwrap();
+    assert!(readonly_tools.iter().all(|t| t["name"] != "vault.browser_autofill"));
+    assert!(readonly_tools.iter().all(|t| t["name"] != "payment.spend_request"));
+}
+
+#[test]
+fn wo_ag_01_readonly_audit_browser_autofill_is_known_but_forbidden_and_audited() {
+    let tr = TempRuntime::new("wo_ag_01_bf");
+    let provider = VaultRuntimeMcpProvider::new(&tr.runtime);
+    let mgr = McpHostManager::new();
+    let ts = now_ms();
+    mgr.set_enabled(true, ts);
+    let (_, ro_tok) = mgr
+        .add_whitelisted_client_with_profile(
+            "ro-bf-client",
+            "RO BF",
+            McpClientProfile::ReadonlyAudit,
+            ts,
+        )
+        .unwrap();
+    let mut sess = None;
+    let init = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "client_id": "ro-bf-client",
+                "handshake_token": ro_tok.as_str()
+            }
+        })
+        .to_string(),
+        ts,
+    );
+    assert!(init.get("result").is_some(), "init={init}");
+
+    let resp = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "vault.browser_autofill",
+                "arguments": { "target_url": "https://example.com", "intent": "login" }
+            }
+        })
+        .to_string(),
+        ts,
+    );
+    assert_eq!(resp["error"]["code"], -32001, "resp={resp}");
+    assert_eq!(resp["error"]["data"]["detail"], "MCP_PROFILE_FORBIDDEN");
+    assert_eq!(resp["error"]["data"]["code"], "MCP_PROFILE_FORBIDDEN");
+    assert_eq!(resp["error"]["data"]["ipc_code"], "forbidden");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("vault.browser_autofill"),
+        "message must name the forbidden tool: {resp}"
+    );
+    assert!(resp.get("result").is_none(), "error reply must not carry result: {resp}");
+    let st = mgr.status(false, ts);
+    assert!(
+        st.recent_audit.iter().any(|e| {
+            e.client_id == "ro-bf-client"
+                && e.action == "vault.browser_autofill"
+                && e.outcome == "blocked"
+                && e.detail == "MCP_PROFILE_FORBIDDEN"
+        }),
+        "blocked audit missing: {:?}",
+        st.recent_audit
+    );
+}
+
+#[test]
+fn wo_ag_01_2026_07_28_stateless_projection_completion_and_deprecation_notice() {
+    let tr = TempRuntime::new("wo_ag_01_era");
+    let provider = VaultRuntimeMcpProvider::new(&tr.runtime);
+    let mgr = McpHostManager::new();
+    let ts = now_ms();
+    mgr.set_enabled(true, ts);
+    let (_, dev_tok) = mgr
+        .add_whitelisted_client_with_profile(
+            "modern-dev",
+            "MODERN DEV",
+            McpClientProfile::DevBlindExec,
+            ts,
+        )
+        .unwrap();
+    let mut sess = None;
+    let auth_meta = json!({
+        "protocolVersion": "2026-07-28",
+        "client_id": "modern-dev",
+        "handshake_token": dev_tok.as_str(),
+        "clientInfo": { "name": "wo-ag-01-host", "version": "1.0.0" }
+    });
+
+    let list1 = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": { "_meta": auth_meta }
+        })
+        .to_string(),
+        ts,
+    );
+    assert!(list1.get("error").is_none(), "list1={list1}");
+    assert_eq!(list1["result"]["_meta"]["cache"]["cacheScope"], "private");
+    assert_eq!(list1["result"]["_meta"]["cache"]["ttlMs"], 300_000);
+    let tools1 = list1["result"]["tools"].as_array().expect("tools array");
+    let names1: Vec<&str> = tools1.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names1.len(), 14, "modern DevBlindExec = 19 allowed - 5 deprecated: {names1:?}");
+    for meta in MCP_TOOL_METADATA {
+        let expected = is_tool_allowed_for_profile(meta.name, McpClientProfile::DevBlindExec)
+            && !meta.hidden_in_2026_07_28;
+        assert_eq!(names1.contains(&meta.name), expected, "modern projection mismatch for {}", meta.name);
+    }
+    for old in DEPRECATED_LEGACY_V1_TOOLS {
+        assert!(!names1.contains(&old), "modern tools/list must hide deprecated {old}");
+    }
+
+    // 同句柄第二次仅带 _meta.protocolVersion：内容/顺序/缓存元数据确定性一致。
+    let list2 = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": { "_meta": { "protocolVersion": "2026-07-28" } }
+        })
+        .to_string(),
+        ts,
+    );
+    assert!(list2.get("error").is_none(), "list2={list2}");
+    assert_eq!(list1["result"]["tools"], list2["result"]["tools"], "modern tools/list order must be deterministic");
+    assert_eq!(list1["result"]["_meta"], list2["result"]["_meta"]);
+
+    // 显式 opt-in（顶层 include_deprecated=true）恢复完整 19 工具，弃用描述带后缀。
+    let opt_top = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": {
+                "_meta": { "protocolVersion": "2026-07-28" },
+                "include_deprecated": true
+            }
+        })
+        .to_string(),
+        ts,
+    );
+    assert!(opt_top.get("error").is_none(), "opt_top={opt_top}");
+    let opt_tools = opt_top["result"]["tools"].as_array().expect("opt-in tools");
+    assert_eq!(opt_tools.len(), 19, "opt-in shows full legacy catalog for Dev");
+    for old in DEPRECATED_LEGACY_V1_TOOLS {
+        assert!(opt_tools.iter().any(|t| t["name"] == old), "opt-in must include {old}");
+    }
+    let old_summary = find_catalog_tool(opt_tools, "vault.list_entities_summary");
+    assert!(old_summary["description"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("[DEPRECATED; removal >= 12 months; use vault.query]"));
+
+    // 显式 opt-in（_meta.includeDeprecated=true）等价。
+    let opt_meta = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/list",
+            "params": { "_meta": { "protocolVersion": "2026-07-28", "includeDeprecated": true } }
+        })
+        .to_string(),
+        ts,
+    );
+    assert!(opt_meta.get("error").is_none(), "opt_meta={opt_meta}");
+    assert_eq!(opt_meta["result"]["tools"], opt_top["result"]["tools"]);
+
+    // 2026-07-28 普通成功 tools/call：resultType == "complete"。
+    let call = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "vault.query",
+                "arguments": { "mode": "entities" },
+                "_meta": { "protocolVersion": "2026-07-28" }
+            }
+        })
+        .to_string(),
+        ts,
+    );
+    assert!(call.get("error").is_none(), "call={call}");
+    assert_eq!(call["result"]["isError"], false);
+    assert_eq!(call["result"]["resultType"], "complete");
+    assert!(call["result"].get("deprecationNotice").is_none());
+
+    // 2026-07-28 调用弃用工具成功：resultType + deprecationNotice。
+    let old_call = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "vault.list_entities_summary",
+                "arguments": { "limit": 10 },
+                "_meta": { "protocolVersion": "2026-07-28" }
+            }
+        })
+        .to_string(),
+        ts,
+    );
+    assert!(old_call.get("error").is_none(), "old_call={old_call}");
+    assert_eq!(old_call["result"]["isError"], false);
+    assert_eq!(old_call["result"]["resultType"], "complete");
+    assert_eq!(
+        old_call["result"]["deprecationNotice"],
+        "[DEPRECATED; removal >= 12 months; use vault.query]"
+    );
+
+    // MRTR input_required 不是完成结果：禁止标注 resultType。
+    let mrtr = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "vault.browser_autofill",
+                "arguments": { "target_url": "https://example.com", "intent": "login" },
+                "_meta": { "protocolVersion": "2026-07-28" }
+            }
+        })
+        .to_string(),
+        ts,
+    );
+    assert!(mrtr.get("error").is_none(), "mrtr={mrtr}");
+    assert_eq!(mrtr["result"]["status"], "input_required");
+    assert!(mrtr["result"]["requestState"].as_str().is_some());
+    assert!(
+        mrtr["result"].get("resultType").is_none(),
+        "MRTR must not be marked complete: {mrtr}"
+    );
+
+    // 错误回复禁止注入 resultType。
+    let missing = handle_mcp_jsonrpc_line(
+        &mgr,
+        &provider,
+        &mut sess,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "arguments": {}, "_meta": { "protocolVersion": "2026-07-28" } }
+        })
+        .to_string(),
+        ts,
+    );
+    assert!(missing.get("error").is_some(), "missing={missing}");
+    assert!(
+        !missing.to_string().contains("resultType"),
+        "error replies must not carry resultType: {missing}"
+    );
 }

@@ -1513,3 +1513,397 @@ fn console_orthogonal_slash_commands_reuse_asset_tools_executor() {
     assert!(pol_openai.summary.contains("OpenAI"));
     assert!(pol_openai.summary.contains("90天"));
 }
+
+// ---------------------------------------------------------------------------
+// WO-AG-01 P0-4 · 控制台本地零出境路由（route_mode=local）红队护栏
+// ---------------------------------------------------------------------------
+
+fn wo_ag_01_upsert_provider(
+    db: &SqlCipherDb,
+    name: &str,
+    protocol: crate::ipc::AiProviderProtocol,
+    base_url: &str,
+    model_id: &str,
+    credential_entity_id: Option<&str>,
+    now: i64,
+) -> crate::ipc::AiProviderDto {
+    use crate::ipc::{AiProviderSyncScope, AiProxyMode, UpsertAiProviderRequest};
+    repo::ai_provider::upsert_ai_provider(
+        db,
+        &UpsertAiProviderRequest {
+            id: None,
+            name: name.to_string(),
+            protocol,
+            base_url: base_url.to_string(),
+            model_id: model_id.to_string(),
+            fast_model_id: None,
+            credential_entity_id: credential_entity_id.map(ToString::to_string),
+            proxy_mode: AiProxyMode::Direct,
+            proxy_url: None,
+            timeout_ms: Some(3000),
+            max_tokens: Some(256),
+            daily_token_limit: Some(10_000),
+            is_default: true,
+            enabled: true,
+            sync_scope: AiProviderSyncScope::LocalOnly,
+        },
+        now,
+    )
+    .unwrap()
+}
+
+fn wo_ag_01_closed_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+fn wo_ag_01_console_req(prompt: &str, route_mode: Option<&str>) -> ConsoleRunRequest {
+    ConsoleRunRequest {
+        prompt: prompt.to_string(),
+        route_mode: route_mode.map(ToString::to_string),
+        target_platform_name: None,
+        target_group_id: None,
+        current_slots: None,
+    }
+}
+
+fn wo_ag_01_ai_row_counts(db: &SqlCipherDb) -> (i64, i64, i64) {
+    let conn = db.conn();
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table};"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    (
+        count("ai_sessions"),
+        count("ai_messages"),
+        count("ai_traces"),
+    )
+}
+
+#[test]
+fn wo_ag_01_p0_4_local_route_mode_hard_blocks_cloud_provider_zero_egress() {
+    use crate::ipc::AiProviderProtocol;
+
+    let mut h = Harness::new("wo-ag-01-local-block-cloud");
+    // 绑定真实金库凭据实体：若未被本地零出境硬阻断，非本地模式确实可以完成阶段 1 预备（Provider 计划）。
+    let cred_ref = h.seal(SecretKind::ApiKey, "sk-cloud-l2-secret-1234567890");
+    let cred = h.create(
+        "Cloud L2 Cred",
+        platform_attrs("Cloud L2 BYOK", Some(cred_ref), None),
+        &[],
+        None,
+    );
+    let cloud = wo_ag_01_upsert_provider(
+        &h.session.db,
+        "Cloud L2 BYOK",
+        AiProviderProtocol::OpenaiCompat,
+        "https://api.example.invalid/v1",
+        "gpt-cloud-x",
+        Some(&cred.id),
+        now_millis() + 10,
+    );
+    let closed_port = wo_ag_01_closed_loopback_port();
+    let base_req = wo_ag_01_console_req("请总结我当前的账号安全策略", Some("local"));
+
+    // 阶段 1 必须在预备云 Provider 之前硬阻断：产物只能是确定性 Ready，绝不产出 Provider 执行计划。
+    let plan = prepare_console_turn(&mut h.session, &base_req, closed_port).unwrap();
+    let response = match plan {
+        ConsoleTurnPlan::Ready(response) => response,
+        _ => panic!("local 零出境模式绝不能为云 L2 Provider 产出可执行计划"),
+    };
+    let expected_note = "00 ROUTE local_zero_egress=1 blocked_cloud_provider=Cloud L2 BYOK";
+    assert_eq!(
+        response.trace_steps.first().map(String::as_str),
+        Some(expected_note)
+    );
+    assert_eq!(response.degrade_tier, ConsoleDegradeTier::TemplateFallback);
+    assert_eq!(response.ollama_status, OllamaProbeStatus::Offline);
+    assert!(!response
+        .trace_steps
+        .iter()
+        .any(|s| s.contains("01 PROVIDER") || s.contains("03 INFER")));
+    assert!(response.airgap_payload_preview.contains("local_rules"));
+    // 零写入：阶段 1 被阻断时不得创建 ai_sessions / ai_messages / ai_traces 行。
+    assert_eq!(wo_ag_01_ai_row_counts(&h.session.db), (0, 0, 0));
+
+    // 同义本地模式取值全部生效。
+    for alias in [
+        "local_only",
+        " local-only ",
+        "zero_outbound",
+        "offline",
+        "local_rules",
+    ] {
+        let req = wo_ag_01_console_req("请总结我当前的账号安全策略", Some(alias));
+        let plan = prepare_console_turn(&mut h.session, &req, closed_port).unwrap();
+        match plan {
+            ConsoleTurnPlan::Ready(resp) => assert!(
+                resp.trace_steps
+                    .iter()
+                    .any(|s| s.contains("local_zero_egress=1 blocked_cloud_provider=Cloud L2 BYOK")),
+                "alias={alias} trace={:?}",
+                resp.trace_steps
+            ),
+            _ => panic!("alias={alias} 必须阻断云 Provider"),
+        }
+    }
+    assert_eq!(wo_ag_01_ai_row_counts(&h.session.db), (0, 0, 0));
+
+    // 正对照：非本地模式（None / "cloud"）保持原路由；阶段 1 正常预备 Provider，route_note 为空。
+    for mode in [None, Some("cloud")] {
+        let req = wo_ag_01_console_req("请总结我当前的账号安全策略", mode);
+        match prepare_console_turn(&mut h.session, &req, closed_port).unwrap() {
+            ConsoleTurnPlan::Provider {
+                prepared, route_note, ..
+            } => {
+                assert!(route_note.is_none());
+                assert_eq!(prepared.provider.id, cloud.id);
+            }
+            ConsoleTurnPlan::Ready(resp)
+                if resp
+                    .trace_steps
+                    .iter()
+                    .any(|s| s.contains("GUARD blocked=PRIVACY_MASK_BLOCKED")) =>
+            {
+                // 并行测试若切至极严遮蔽态，L2 被既有全防窥门禁拒绝：仍证明未走本地阻断分支。
+                assert!(!resp
+                    .trace_steps
+                    .iter()
+                    .any(|s| s.contains("local_zero_egress")));
+            }
+            _ => panic!("非本地模式云 Provider 应进入既有 Provider 预备路径 / 全防窥 Refused"),
+        }
+    }
+}
+
+#[test]
+fn wo_ag_01_p0_4_local_route_mode_allows_l1_loopback_provider_with_route_trace() {
+    use crate::ipc::AiProviderProtocol;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let mut h = Harness::new("wo-ag-01-local-l1-provider");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let provider_port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(String::new()));
+    let captured_clone = Arc::clone(&captured);
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&req_buf[..pos]).to_string();
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        *captured_clone.lock().unwrap() = String::from_utf8_lossy(&req_buf).to_string();
+        let body = r#"{"model":"qwen2.5:14b","message":{"role":"assistant","content":"本地回环 Provider 已完成脱敏巡检建议。"},"prompt_eval_count":12,"eval_count":8,"done":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    });
+
+    let provider = wo_ag_01_upsert_provider(
+        &h.session.db,
+        "Local Qwen 14B",
+        AiProviderProtocol::OllamaNative,
+        &format!("http://127.0.0.1:{provider_port}"),
+        "qwen2.5:14b",
+        None,
+        now_millis() + 10,
+    );
+    let closed_port = wo_ag_01_closed_loopback_port();
+    let req = wo_ag_01_console_req(
+        "请总结我当前的账号安全态势，附带测试 key sk-live-secret-998877665544332211",
+        Some("local"),
+    );
+    let resp = run_console_command_with_ollama_port(&mut h.session, &req, closed_port).unwrap();
+    let _ = server.join();
+
+    assert_eq!(resp.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert_eq!(resp.ollama_status, OllamaProbeStatus::Offline);
+    assert_eq!(
+        resp.trace_steps.first().map(String::as_str),
+        Some("00 ROUTE local_zero_egress=1 allowed_local_provider=Local Qwen 14B tier=L1_LOOPBACK")
+    );
+    assert!(resp.trace_steps.iter().any(|s| s
+        == "01 PROVIDER name=Local Qwen 14B protocol=ollama_native tier=L1_LOOPBACK"));
+    assert!(resp
+        .trace_steps
+        .iter()
+        .any(|s| s.starts_with("03 INFER model=qwen2.5:14b ")));
+    assert!(resp
+        .summary
+        .contains("[Local Qwen 14B · qwen2.5:14b · Airlock 脱敏"));
+    assert!(resp.summary.contains("本地回环 Provider 已完成脱敏巡检建议。"));
+    assert!(resp.redacted_count >= 1);
+
+    let wire = captured.lock().unwrap();
+    assert!(wire.starts_with("POST /api/chat"), "wire={wire}");
+    assert!(!wire.contains("sk-live-secret-998877665544332211"));
+
+    let sessions = repo::ai_provider::list_ai_sessions(&h.session.db, 10).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].message_count, 2);
+    let traces =
+        repo::ai_provider::list_ai_traces(&h.session.db, Some(&provider.id), 10).unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].outcome, "ok");
+    assert_eq!(traces[0].route_tier, "L1_LOOPBACK");
+    assert_eq!(
+        traces[0].session_id.as_deref(),
+        Some(sessions[0].id.as_str()),
+        "阶段 3 回填的 ai_sessions id 必须关联到 Trace"
+    );
+}
+
+#[test]
+fn wo_ag_01_p0_4_local_route_mode_blocks_cloud_then_uses_loopback_ollama() {
+    use crate::ipc::AiProviderProtocol;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let mut h = Harness::new("wo-ag-01-local-fallback-ollama");
+    let cred_ref = h.seal(SecretKind::ApiKey, "sk-cloud-l2-secret-1234567890");
+    let cred = h.create(
+        "Cloud L2 Cred",
+        platform_attrs("Cloud L2 BYOK", Some(cred_ref), None),
+        &[],
+        None,
+    );
+    let cloud = wo_ag_01_upsert_provider(
+        &h.session.db,
+        "Cloud L2 BYOK",
+        AiProviderProtocol::OpenaiCompat,
+        "https://api.example.invalid/v1",
+        "gpt-cloud-x",
+        Some(&cred.id),
+        now_millis() + 10,
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured_chat = Arc::new(Mutex::new(String::new()));
+    let captured_clone = Arc::clone(&captured_chat);
+    let server = std::thread::spawn(move || {
+        // 预期 3 次连接：1) probe /api/tags  2) discover /api/tags  3) POST /api/chat
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&req_buf[..pos]).to_string();
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if req_buf.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req_str = String::from_utf8_lossy(&req_buf).to_string();
+            let body = if req_str.starts_with("GET /api/tags") {
+                r#"{"models":[{"name":"qwen2.5:7b"}]}"#.to_string()
+            } else {
+                *captured_clone.lock().unwrap() = req_str;
+                r#"{"model":"qwen2.5:7b","message":{"role":"assistant","content":"建议先运行 /audit 检查跨组凭据复用。"},"done":true}"#.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    let req = wo_ag_01_console_req("请总结我当前的账号安全策略", Some("local"));
+    let resp = run_console_command_with_ollama_port(&mut h.session, &req, port).unwrap();
+    let _ = server.join();
+
+    assert_eq!(resp.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert_eq!(resp.ollama_status, OllamaProbeStatus::Online);
+    assert_eq!(
+        resp.trace_steps.first().map(String::as_str),
+        Some("00 ROUTE local_zero_egress=1 blocked_cloud_provider=Cloud L2 BYOK")
+    );
+    assert!(resp
+        .trace_steps
+        .iter()
+        .any(|s| s.starts_with("03 OLLAMA model=qwen2.5:7b ")));
+    assert!(resp
+        .summary
+        .starts_with("[本地模型 qwen2.5:7b · Airlock 脱敏"));
+    assert!(resp.summary.contains("建议先运行 /audit"));
+    assert!(captured_chat
+        .lock()
+        .unwrap()
+        .starts_with("POST /api/chat"));
+
+    // 云 Provider 零触达：无其 Trace / 会话；仅本机 Ollama 会话（provider_id=None）落库。
+    let sessions = repo::ai_provider::list_ai_sessions(&h.session.db, 10).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].provider_id, None);
+    assert_eq!(sessions[0].message_count, 2);
+    assert!(repo::ai_provider::list_ai_traces(&h.session.db, Some(&cloud.id), 10)
+        .unwrap()
+        .is_empty());
+    let traces = repo::ai_provider::list_ai_traces(&h.session.db, None, 10).unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].protocol, "ollama_native");
+    assert_eq!(traces[0].outcome, "ok");
+}

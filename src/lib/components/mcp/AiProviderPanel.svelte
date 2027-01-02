@@ -564,12 +564,20 @@
             { value: "", label: zh ? "无凭据（仅本地回环）" : "None (local loopback only)" },
             ...entities.map((ent) => ({ value: ent.id, label: `${ent.display_name} · ${entityTypeLabel(ent.entity_type)}` })),
           ]}
-          bind:value={formCredentialEntityId}
-          ariaLabel={zh ? "绑定金库凭据" : "Bound Vault Credential"}
-        />
-      </div>
+        bind:value={formCredentialEntityId}
+        ariaLabel={zh ? "绑定金库凭据" : "Bound Vault Credential"}
+      />
+    </div>
 
-      <div class="aip-grid">
+    {#if formProtocol !== "ollama_native"}
+      <p class="aip-hint" data-hint="credential-entity-required">
+        {zh
+          ? "外部模型必须绑定金库凭据实体 credential_entity_id。Step-5：请先创建存放 StepFun API Key 的凭据实体，再在上方选择绑定（不自动填充；未绑定将报 PROVIDER_CREDENTIAL_MISSING）。"
+          : "External providers must bind a vault credential entity via credential_entity_id. Step-5: create a credential entity holding the StepFun API Key, then select it above (never auto-filled; unbound calls fail with PROVIDER_CREDENTIAL_MISSING)."}
+      </p>
+    {/if}
+
+    <div class="aip-grid">
         <div class="aip-field">
           <span>{zh ? "出网代理" : "Proxy Mode"}</span>
           <AnchoredSelect

@@ -912,8 +912,8 @@
   <details class="mhp-details">
     <summary class="mhp-summary f-mono">
       {zh
-        ? "外向能力契约（5 大能力域 · 兼容 2024-11-05）"
-        : "Outward Tool Scope (5 domains · 2024-11-05 compatible)"}
+        ? "外向能力契约（5 大能力域 · MCP 2026-07-28 双纪元 · 兼容 2025-11-25 / 2024-11-05）"
+        : "Outward Tool Scope (5 domains · MCP 2026-07-28 dual-era · 2025-11-25 / 2024-11-05 compatible)"}
     </summary>
     <div class="mhp-badges f-mono">
       <span class="mhp-badge" title="vault.query · vault.scan · vault.probe · vault.compile">

@@ -291,26 +291,6 @@ pub fn is_step5_model(model_id: &str) -> bool {
         || tail.starts_with("step-5.")
 }
 
-/// 当未绑定金库凭据且目标为 Step-5 模型或 StepFun 端点时，允许从进程环境变量 `STEP_API_KEY` 只读回退。
-/// 密钥仅驻留 `Zeroizing<String>` 并在构造报文后立刻清零，绝不写入数据库、前端或代码仓。
-pub fn resolve_step5_env_credential(
-    model_id: &str,
-    host: &str,
-) -> Option<(Zeroizing<String>, String)> {
-    let host_lc = host.trim().to_ascii_lowercase();
-    if !is_step5_model(model_id) && host_lc != "api.stepfun.ai" {
-        return None;
-    }
-    let raw = std::env::var("STEP_API_KEY").ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let secret = Zeroizing::new(trimmed.to_string());
-    let fp = compute_credential_sha256_12(secret.as_str());
-    Some((secret, fp))
-}
-
 /// 从 Vault ColdStore 按 `credential_entity_id` 瞬时解密 API Key（依次尝试 ApiKey -> OauthToken -> Password）。
 pub fn resolve_provider_credential(
     session: &VaultSession,
@@ -939,19 +919,18 @@ pub fn prepare_provider_invocation(
     enforce_daily_token_budget(session, provider, now_ms, session_id)?;
 
     // 4. 运行时凭据自引用解密（Zeroizing 内存态，组装报文后立刻清零）；
-    //    若未绑定金库凭据且命中 Step-5，则只读回退环境变量 STEP_API_KEY。
+    //    仅允许金库凭据实体单源，严禁环境变量回退；非回环外部 Provider 未绑定时硬失败。
     let (api_key_zeroizing, cred_fp) = {
         let (vault_key, vault_fp) =
             resolve_provider_credential(session, provider.credential_entity_id.as_deref())?;
-        if vault_key.is_some() {
-            (vault_key, vault_fp)
-        } else if let Some((env_key, env_fp)) =
-            resolve_step5_env_credential(&provider.model_id, &endpoint.host)
-        {
-            (Some(env_key), Some(env_fp))
-        } else {
-            (None, None)
+        if vault_key.is_none() && !is_l1_loopback_provider(provider.protocol, &provider.base_url) {
+            return Err(IpcError {
+                code: IpcErrorCode::ValidationFailed,
+                message: "外部 AI Provider 必须绑定金库凭据实体 credential_entity_id 后才能调用（Step-5 需绑定存放 StepFun API Key 的凭据实体）".to_string(),
+                detail: Some("PROVIDER_CREDENTIAL_MISSING".to_string()),
+            });
         }
+        (vault_key, vault_fp)
     };
 
     // 5. Airlock 双向占位脱敏（注入活跃邮件 OTP）
@@ -1298,17 +1277,17 @@ mod r4_14_cloud_guard_tests {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "step-5".to_string());
-        assert!(
-            std::env::var("STEP_API_KEY")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false),
-            "STEP_API_KEY must be set to run live_step5_risk_analysis_smoke"
-        );
-
         let endpoint = parse_and_validate_endpoint(AiProviderProtocol::OpenaiCompat, &base_url)
             .expect("validate step-5 https endpoint");
-        let (api_key, cred_fp) = resolve_step5_env_credential(&model_id, &endpoint.host)
-            .expect("resolve STEP_API_KEY from env");
+        let raw_api_key = std::env::var("STEP_API_KEY")
+            .expect("STEP_API_KEY must be set to run live_step5_risk_analysis_smoke");
+        let api_key = Zeroizing::new(raw_api_key.trim().to_string());
+        drop(raw_api_key);
+        assert!(
+            !api_key.is_empty(),
+            "STEP_API_KEY must be non-empty to run live_step5_risk_analysis_smoke"
+        );
+        let cred_fp = compute_credential_sha256_12(api_key.as_str());
 
         // Airlock 脱敏验证：即使输入含疑似密料也先经 L2 气闸剥离，且只发脱敏聚合风险摘要
         let raw_summary = "Vault risk summary (sanitized): weak_passwords=2, reused_passwords=3, expiring_30d=1, totp_missing=4, nhi_scope_drifted=1, sample_leak=sk-proj-99887766554433221100";

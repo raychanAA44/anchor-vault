@@ -35,11 +35,36 @@ pub async fn vault_probe_ollama() -> Result<ProbeOllamaResponse, IpcError> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_run_console_command(
+pub async fn vault_run_console_command(
     state: State<'_, VaultRuntime>,
     request: ConsoleRunRequest,
 ) -> Result<ConsoleRunResponse, IpcError> {
-    state.with_session(|session| local_engine::run_console_command(session, &request))
+    run_console_command_async(state.inner(), request, local_engine::DEFAULT_OLLAMA_PORT).await
+}
+
+/// WO-AG-01 P0-3：控制台三段式编排（短持锁预备 → `spawn_blocking` 锁外推理 → epoch 核验后短持锁提交）。
+/// 在途 Provider / Ollama 推理不持有会话锁：`lock()` 可立即完成；锁屏后阶段 3 返回 `CryptoLocked` 且零写入。
+pub(crate) async fn run_console_command_async(
+    runtime: &VaultRuntime,
+    request: ConsoleRunRequest,
+    ollama_port: u16,
+) -> Result<ConsoleRunResponse, IpcError> {
+    let (epoch, plan) = runtime.with_session_epoch(|session, epoch| {
+        Ok((
+            epoch,
+            local_engine::prepare_console_turn(session, &request, ollama_port)?,
+        ))
+    })?;
+    if let local_engine::ConsoleTurnPlan::Ready(response) = plan {
+        return Ok(response);
+    }
+    let executed =
+        tauri::async_runtime::spawn_blocking(move || local_engine::execute_console_turn(plan))
+            .await
+            .map_err(join_error)?;
+    runtime.with_session_epoch_checked(epoch, |session, _epoch| {
+        local_engine::finalize_console_turn(session, executed)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -904,5 +929,180 @@ mod ssh_agent_guard_tests {
 
         runtime.lock();
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod console_three_phase_tests {
+    use super::*;
+    use crate::core::crypto::MasterKey;
+    use crate::core::storage::keys::VaultKeys;
+    use crate::runtime::VaultRuntime;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn wo_ag_01_dev_keys() -> VaultKeys {
+        VaultKeys::from_root_key(&MasterKey::from_bytes([0x42u8; 32]), &[0x24u8; 16])
+            .expect("vault keys")
+    }
+
+    fn wo_ag_01_make_unlocked_runtime(tag: &str) -> (std::path::PathBuf, VaultRuntime) {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor-vault-console-3phase-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = VaultRuntime::open_dev(&dir, wo_ag_01_dev_keys()).expect("open_dev");
+        (dir, rt)
+    }
+
+    /// WO-AG-01 P0-3 红队：Ollama `/api/chat` 在途挂起期间 `lock()` 必须快速回传；
+    /// 锁屏后网络调用晚到返回，阶段 3 `with_session_epoch_checked` 必须拒绝（CryptoLocked）且零脏写入。
+    #[test]
+    fn wo_ag_01_p0_3_console_ollama_hang_releases_lock_and_late_result_writes_zero_rows() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (chat_started_tx, chat_started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let server = std::thread::spawn(move || {
+            // 连接 1：阶段 1 probe GET /api/tags；连接 2：阶段 2 discover GET /api/tags；
+            // 连接 3：阶段 2 POST /api/chat（收到请求后挂起，直到测试放行才回包）。
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf).to_string();
+                if req_str.starts_with("GET /api/tags") {
+                    let body = r#"{"models":[{"name":"qwen2.5:7b"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                } else {
+                    // /api/chat：已进入在途网络调用，通知测试线程后挂起等待放行。
+                    let _ = chat_started_tx.send(());
+                    let guard = release_rx.lock().unwrap();
+                    let _ = guard.recv_timeout(Duration::from_secs(30));
+                    drop(guard);
+                    let body = r#"{"model":"qwen2.5:7b","message":{"role":"assistant","content":"LATE-REPLY-MUST-NOT-PERSIST"},"done":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+            }
+        });
+
+        let (dir, rt) = wo_ag_01_make_unlocked_runtime("hang");
+        let rt = Arc::new(rt);
+        let rt_thread = Arc::clone(&rt);
+        let handle = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(run_console_command_async(
+                &rt_thread,
+                ConsoleRunRequest {
+                    prompt: "请总结我当前的账号安全策略".to_string(),
+                    route_mode: Some("local".to_string()),
+                    target_platform_name: None,
+                    target_group_id: None,
+                    current_slots: None,
+                },
+                port,
+            ))
+        });
+
+        chat_started_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("Ollama /api/chat 请求应到达 mock 并挂起");
+
+        // 1) 会话锁探针：在途 /api/chat 挂起期间，会话锁必须立即可得（若持锁 I/O 此处会阻塞至超时）。
+        let probe_started = Instant::now();
+        rt.with_session(|_| Ok(())).expect("session probe during hang");
+        let probe_elapsed = probe_started.elapsed();
+
+        // 2) 完整 lock()：独立线程 + 超时收口，证明不被在途网络 I/O 阻塞。
+        let (lock_tx, lock_rx) = mpsc::channel();
+        let rt_lock = Arc::clone(&rt);
+        std::thread::spawn(move || {
+            let _ = lock_tx.send(rt_lock.lock());
+        });
+        let lock_started = Instant::now();
+        let _lock_result = lock_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lock() 必须在在途网络挂起期间快速返回");
+        let lock_elapsed = lock_started.elapsed();
+        eprintln!(
+            "WO-AG-01 P0-3 console hang: session probe elapsed={probe_elapsed:?}, lock() elapsed={lock_elapsed:?}"
+        );
+        assert!(
+            probe_elapsed < Duration::from_millis(100),
+            "锁探针耗时 {probe_elapsed:?} 必须 <100ms（持锁网络 I/O 回归）"
+        );
+        assert!(
+            lock_elapsed < Duration::from_millis(5000),
+            "lock() 在挂起期间必须回传，实际 {lock_elapsed:?}"
+        );
+
+        // 3) 放行挂起的 /api/chat；worker 晚到返回后，阶段 3 必须因 epoch 变更被拒绝。
+        release_tx.send(()).expect("release gated /api/chat");
+        let res = handle.join().expect("console worker thread panicked");
+        let err = res.expect_err("锁屏后在途推理晚到结果必须被阶段 3 拒绝");
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::CryptoLocked);
+        drop(rt);
+
+        // 4) 重新打开同一金库，核验零脏写入（ai_sessions / ai_messages / ai_traces 均 0 行）。
+        let rt2 = VaultRuntime::open_dev(&dir, wo_ag_01_dev_keys()).expect("reopen_dev");
+        let counts = rt2
+            .with_session(|session| {
+                let conn = session.db.conn();
+                let count = |table: &str| -> i64 {
+                    conn.query_row(&format!("SELECT COUNT(*) FROM {table};"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap()
+                };
+                Ok((
+                    count("ai_sessions"),
+                    count("ai_messages"),
+                    count("ai_traces"),
+                ))
+            })
+            .expect("count ai rows after lock");
+        assert_eq!(
+            counts,
+            (0, 0, 0),
+            "锁屏后在途推理晚到结果必须零脏写入（ai_sessions / ai_messages / ai_traces）"
+        );
+        drop(rt2);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

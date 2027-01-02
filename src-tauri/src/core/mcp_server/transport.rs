@@ -986,11 +986,6 @@ mod tests {
             assert_eq!(
                 names,
                 vec![
-                    "vault.list_entities_summary",
-                    "vault.get_entity_metadata",
-                    "vault.check_risk_propagation",
-                    "vault.propose_change",
-                    "vault.request_blind_handle",
                     "vault.query",
                     "vault.compile",
                     "vault.scan",
@@ -1001,6 +996,7 @@ mod tests {
                     "auth.ephemeral",
                     "control.lease",
                     "vault.browser_autofill",
+                    "payment.spend_request",
                     "policy.query",
                     "control.provider",
                     "control.capabilities",
