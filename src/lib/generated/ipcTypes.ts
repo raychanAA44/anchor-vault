@@ -966,6 +966,7 @@ export type ConsoleActionKind = "prefill_register" | "diagnose_error" | "preflig
 
 export interface ConsoleRunRequest {
   prompt: string;
+  session_id?: string;
   route_mode?: string;
   target_platform_name?: string;
   target_group_id?: string;

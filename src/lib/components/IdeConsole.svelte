@@ -125,6 +125,7 @@
   let inputEl = $state<HTMLInputElement | null>(null);
   let timers: ReturnType<typeof setTimeout>[] = [];
   let runSeq = 0;
+  let consoleSessionId = "";
   let lastUndoSeq = 0;
   let toolsCancelSeq = $state(0);
   let toolsResetSeq = $state(0);
@@ -155,6 +156,11 @@
     }
   });
 
+  function newConsoleSessionId(): string {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return `aisess_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  }
 
   function clearTimers() {
     for (const id of timers) clearTimeout(id);
@@ -194,6 +200,8 @@
     appendConsoleChunk(streamRunId, { kind: "status", text: `intent:${q.slice(0, 80)}` });
     cmdInput = q;
     running = true;
+    // WO-AG-02：仅自然语言推理续接同一脱敏会话；清空即重置。
+    if (!consoleSessionId && !q.startsWith("/")) consoleSessionId = newConsoleSessionId();
     traceCollapsed = false;
     scrollLatch.reset();
     traceMode = "pinned";
@@ -232,6 +240,7 @@
     try {
       res = await runConsoleCommand({
         prompt: q,
+        session_id: consoleSessionId || undefined,
         route_mode: airgapMode,
         target_platform_name: vaultStore.registerFormState.platform,
         target_group_id: vaultStore.registerFormState.groupId || undefined,
@@ -344,6 +353,7 @@
     runSeq += 1;
     toolsCancelSeq += 1;
     lastToolCalls = 0;
+    consoleSessionId = "";
     airgapPreview = "";
     redactedCount = 0;
     cmdOtp = null;
@@ -378,6 +388,7 @@
     scannerApprovedIds = [];
     payloadOpen = false;
     lastToolCalls = 0;
+    consoleSessionId = "";
     airgapPreview = "";
     redactedCount = 0;
     cmdOtp = null;

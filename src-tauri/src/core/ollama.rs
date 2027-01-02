@@ -14,6 +14,10 @@ use crate::ipc::{OllamaProbeStatus, ProbeOllamaResponse};
 
 pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 pub const MAX_CHAT_RESPONSE_BYTES: usize = 128 * 1024;
+/// 六个内部低危工具的保守体积估算（token），用于 `/api/ps` 上下文告警。
+pub const OLLAMA_TOOL_FOOTPRINT_ESTIMATE_TOKENS: u64 = 1536;
+/// 上下文安全余量倍数：建议 context_length >= 工具体积估算 × 3。
+pub const OLLAMA_TOOL_CONTEXT_HEADROOM_FACTOR: u64 = 3;
 
 const TOTAL_BUDGET: Duration = Duration::from_millis(500);
 const CONNECT_BUDGET: Duration = Duration::from_millis(220);
@@ -153,7 +157,10 @@ pub fn chat_ollama_sanitized_on_port<S1: AsRef<str>, S2: AsRef<str>>(
         "messages": [
             { "role": "system", "content": sys_res.sanitized_text },
             { "role": "user", "content": usr_res.sanitized_text },
-        ]
+        ],
+        "options": {
+            "num_ctx": crate::core::ai_provider::OLLAMA_TOOL_MIN_NUM_CTX
+        }
     })
     .to_string();
 
@@ -429,22 +436,99 @@ fn probe_port(port: u16) -> ProbeOllamaResponse {
         }
     }
 
-    let latency_ms = started.elapsed().as_millis() as u64;
     if is_ollama_tags_response(&response) {
+        let deadline = started + TOTAL_BUDGET - DEADLINE_HEADROOM;
+        let context_length = fetch_ollama_ps_context_length(port, deadline);
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let warning_threshold =
+            OLLAMA_TOOL_FOOTPRINT_ESTIMATE_TOKENS * OLLAMA_TOOL_CONTEXT_HEADROOM_FACTOR;
+        let message = match context_length {
+            Some(ctx) if ctx < warning_threshold => format!(
+                "本地 Ollama 在线；警告：/api/ps context_length={ctx} 低于建议阈值 {warning_threshold}（工具体积估算 {OLLAMA_TOOL_FOOTPRINT_ESTIMATE_TOKENS} × {OLLAMA_TOOL_CONTEXT_HEADROOM_FACTOR}），工具定义可能被静默截断，建议将 num_ctx 提升至 >=16384"
+            ),
+            _ => "本地 Ollama 在线，可使用本地模型路由".to_string(),
+        };
         ProbeOllamaResponse {
             status: OllamaProbeStatus::Online,
             endpoint,
             latency_ms,
             fallback_mode: "ollama".to_string(),
-            message: "本地 Ollama 在线，可使用本地模型路由".to_string(),
+            message,
         }
     } else {
+        let latency_ms = started.elapsed().as_millis() as u64;
         offline(
             endpoint,
             latency_ms,
             "127.0.0.1 响应非 Ollama /api/tags 或非 200，已切换纯本地规则引擎",
         )
     }
+}
+
+/// 在剩余 500ms 总预算内读取 `/api/ps` 已加载模型的 `context_length`；任何失败返回 None（不影响在线态）。
+fn fetch_ollama_ps_context_length(port: u16, deadline: Instant) -> Option<u64> {
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    let mut stream = connect_ollama_loopback(port, remaining.min(CONNECT_BUDGET)).ok()?;
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let io_budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(IO_BUDGET_CAP)
+        .max(Duration::from_millis(1));
+    stream.set_write_timeout(Some(io_budget)).ok()?;
+    stream.set_read_timeout(Some(io_budget)).ok()?;
+    let request = b"GET /api/ps HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    stream.write_all(request).ok()?;
+    let _ = stream.flush();
+    let mut response = Vec::with_capacity(MAX_RESPONSE_BYTES);
+    let mut buffer = [0u8; 1024];
+    loop {
+        if response.len() >= MAX_RESPONSE_BYTES {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let read_budget = deadline
+            .saturating_duration_since(now)
+            .min(IO_BUDGET_CAP)
+            .max(Duration::from_millis(1));
+        if stream.set_read_timeout(Some(read_budget)).is_err() {
+            break;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                let limit = MAX_RESPONSE_BYTES.saturating_sub(response.len());
+                response.extend_from_slice(&buffer[..count.min(limit)]);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let value = parse_http_json_body(&response)?;
+    if let Some(models) = value.get("models").and_then(|v| v.as_array()) {
+        if let Some(ctx) = models
+            .iter()
+            .find_map(|m| m.get("context_length").and_then(|v| v.as_u64()))
+        {
+            return Some(ctx);
+        }
+    }
+    value.get("context_length").and_then(|v| v.as_u64())
 }
 
 fn offline(endpoint: String, latency_ms: u64, message: &str) -> ProbeOllamaResponse {
@@ -766,6 +850,13 @@ mod tests {
 
         let wire = captured.lock().unwrap();
         assert!(wire.starts_with("POST /api/chat"), "wire={wire}");
+        let (_, body) = wire.split_once("\r\n\r\n").expect("HTTP wire body");
+        let body_json: serde_json::Value = serde_json::from_str(body).expect("JSON body");
+        let num_ctx = body_json["options"]["num_ctx"].as_u64().unwrap_or(0);
+        assert!(
+            num_ctx >= u64::from(crate::core::ai_provider::OLLAMA_TOOL_MIN_NUM_CTX),
+            "chat request must set options.num_ctx >= 16384, got {num_ctx}"
+        );
         assert!(!wire.contains("SuperSecretVault99!"), "leaked context secret!");
         assert!(!wire.contains("MyPass888!"), "leaked password!");
         assert!(!wire.contains("739204"), "leaked active mail OTP!");
@@ -871,5 +962,71 @@ mod tests {
             reason.contains("OLLAMA_NO_CLOUD=1"),
             "expected OLLAMA_NO_CLOUD=1 guidance: {reason}"
         );
+    }
+
+    fn spawn_tags_then_ps_listener(
+        tags_response: &'static str,
+        ps_response: Option<&'static str>,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for index in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                if index == 0 {
+                    let _ = stream.write_all(tags_response.as_bytes());
+                } else if let Some(ps) = ps_response {
+                    let _ = stream.write_all(ps.as_bytes());
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn probe_ollama_ps_low_context_warns_without_losing_online_status() {
+        let tags = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{\"models\":[{\"name\":\"qwen3:8b\"}]}";
+        let ps = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 54\r\n\r\n{\"models\":[{\"name\":\"qwen3:8b\",\"context_length\":2048}]}";
+        let (port, handle) = spawn_tags_then_ps_listener(tags, Some(ps));
+        let started = Instant::now();
+        let probe = probe_ollama_port(port);
+        let elapsed = started.elapsed();
+        let _ = handle.join();
+        assert_eq!(probe.status, OllamaProbeStatus::Online);
+        assert_eq!(probe.fallback_mode, "ollama");
+        assert!(
+            probe.message.contains("context_length=2048"),
+            "expected non-blocking context warning, got: {}",
+            probe.message
+        );
+        assert!(probe.message.contains("16384"));
+        assert!(
+            elapsed <= Duration::from_millis(560),
+            "probe with /api/ps must stay within 500ms budget, actual {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn probe_ollama_ps_high_or_missing_context_never_reports_offline() {
+        let tags = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{\"models\":[{\"name\":\"qwen3:8b\"}]}";
+        let ps_high = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 55\r\n\r\n{\"models\":[{\"name\":\"qwen3:8b\",\"context_length\":32768}]}";
+        let (port, handle) = spawn_tags_then_ps_listener(tags, Some(ps_high));
+        let probe = probe_ollama_port(port);
+        let _ = handle.join();
+        assert_eq!(probe.status, OllamaProbeStatus::Online);
+        assert!(!probe.message.contains("警告"), "unexpected warning: {}", probe.message);
+
+        // /api/ps 连接失败/无响应不得误报离线。
+        let (port, handle) = spawn_tags_then_ps_listener(tags, None);
+        let probe = probe_ollama_port(port);
+        let _ = handle.join();
+        assert_eq!(probe.status, OllamaProbeStatus::Online);
+        assert!(!probe.message.contains("警告"), "unexpected warning: {}", probe.message);
     }
 }

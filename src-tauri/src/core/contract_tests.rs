@@ -2215,6 +2215,7 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
     });
     assert_roundtrip(&ConsoleRunRequest {
         prompt: "register oracle".to_string(),
+        session_id: Some("aisess_contract_roundtrip".to_string()),
         route_mode: Some("local_rules".to_string()),
         target_platform_name: Some("Oracle".to_string()),
         target_group_id: Some("grp_a".to_string()),

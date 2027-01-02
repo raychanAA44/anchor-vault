@@ -463,3 +463,476 @@ fn unbound_external_providers_ignore_step_api_key_env_and_fail_closed() {
     let _ = std::fs::remove_dir_all(&dir);
     drop(_env_guard);
 }
+
+// ---------------------------------------------------------------------------
+// WO-AG-02 · AI Provider 工具协议切片测试
+// ---------------------------------------------------------------------------
+
+fn wire_json_body(wire: &str) -> serde_json::Value {
+    let (_, body) = wire.split_once("\r\n\r\n").expect("HTTP wire must contain header boundary");
+    serde_json::from_str(body).expect("HTTP wire body must be valid JSON")
+}
+
+fn ai_tool_fixture_tools() -> Vec<serde_json::Value> {
+    vec![json!({
+        "name": "vault.query",
+        "description": "query vault metadata",
+        "parameters": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "query": {"type": "string", "description": "search text"},
+                "limit": {"type": "integer"},
+                "filter": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "nested": {
+                            "type": "object",
+                            "properties": {"deep": {"type": "string"}}
+                        }
+                    }
+                }
+            },
+            "required": ["query"]
+        }
+    })]
+}
+
+fn ai_tool_fixture_messages() -> Vec<serde_json::Value> {
+    vec![
+        json!({"role": "user", "content": "find accounts"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_1", "name": "vault.query", "arguments": {"query": "bank"}}]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "vault.query",
+            "content": "{\"items\":[]}"
+        }),
+    ]
+}
+
+fn mock_http_json_response(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+#[test]
+fn tool_serialization_for_four_protocols_is_lightweight_and_omits_cross_vendor_keywords() {
+    use super::build_tool_http_request;
+
+    let tools = ai_tool_fixture_tools();
+    let messages = ai_tool_fixture_messages();
+    let call = |protocol| {
+        build_tool_http_request(
+            protocol,
+            "127.0.0.1",
+            11434,
+            "",
+            "qwen3:8b",
+            "system",
+            &messages,
+            &tools,
+            256,
+            None,
+        )
+        .unwrap()
+    };
+
+    // Ollama native: OpenAI-like tools, arguments object, role:tool backfill.
+    let wire = call(AiProviderProtocol::OllamaNative);
+    let body = wire_json_body(&wire);
+    assert!(body.get("format").is_none());
+    assert!(body.get("response_format").is_none());
+    let params = &body["tools"][0]["function"]["parameters"];
+    assert!(params.get("$schema").is_none());
+    assert!(params.get("additionalProperties").is_none());
+    assert_eq!(params["properties"]["limit"]["type"], json!(["integer", "null"]));
+    assert_eq!(params["properties"]["query"]["type"], json!("string"));
+    assert_eq!(body["messages"][2]["tool_calls"][0]["function"]["name"], "vault.query");
+    assert_eq!(body["messages"][2]["tool_calls"][0]["function"]["arguments"]["query"], "bank");
+    assert_eq!(body["messages"][3]["role"], "tool");
+    assert_eq!(body["messages"][3]["tool_name"], "vault.query");
+
+    // OpenAI compatible: function tools with JSON-string arguments and tool_call_id.
+    let wire = call(AiProviderProtocol::OpenaiCompat);
+    let body = wire_json_body(&wire);
+    assert!(body.get("format").is_none());
+    assert!(body.get("response_format").is_none());
+    assert_eq!(body["tools"][0]["type"], "function");
+    let oa_params = &body["tools"][0]["function"]["parameters"];
+    assert!(oa_params.get("$schema").is_none());
+    assert!(oa_params.get("additionalProperties").is_none());
+    assert_eq!(oa_params["properties"]["limit"]["type"], json!(["integer", "null"]));
+    let fn_args = body["messages"][2]["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .expect("OpenAI arguments must be a JSON string");
+    let parsed: serde_json::Value = serde_json::from_str(fn_args).unwrap();
+    assert_eq!(parsed["query"], "bank");
+    assert_eq!(body["messages"][3]["tool_call_id"], "call_1");
+    assert_eq!(body["messages"][3]["role"], "tool");
+
+    // Anthropic: input_schema + tool_use / tool_result blocks.
+    let wire = call(AiProviderProtocol::Anthropic);
+    let body = wire_json_body(&wire);
+    assert!(body.get("format").is_none());
+    assert!(body.get("response_format").is_none());
+    assert_eq!(body["tools"][0]["name"], "vault.query");
+    let an_params = &body["tools"][0]["input_schema"];
+    assert!(an_params.get("$schema").is_none());
+    assert!(an_params.get("additionalProperties").is_none());
+    assert_eq!(an_params["properties"]["limit"]["type"], json!(["integer", "null"]));
+    let assistant = &body["messages"][1];
+    assert_eq!(assistant["role"], "assistant");
+    let tool_use = assistant["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "tool_use")
+        .expect("assistant tool_use block");
+    assert_eq!(tool_use["id"], "call_1");
+    assert_eq!(tool_use["input"]["query"], "bank");
+    let tool_result = &body["messages"][2];
+    assert_eq!(tool_result["role"], "user");
+    assert_eq!(tool_result["content"][0]["type"], "tool_result");
+    assert_eq!(tool_result["content"][0]["tool_use_id"], "call_1");
+    assert_eq!(tool_result["content"][0]["content"], "{\"items\":[]}");
+
+    // Gemini: functionDeclarations + functionCall / functionResponse.
+    let wire = call(AiProviderProtocol::Gemini);
+    let body = wire_json_body(&wire);
+    assert!(body.get("format").is_none());
+    assert!(body.get("response_format").is_none());
+    let decl = &body["tools"][0]["functionDeclarations"][0];
+    assert_eq!(decl["name"], "vault.query");
+    let gm_params = &decl["parameters"];
+    assert!(gm_params.get("$schema").is_none());
+    assert!(gm_params.get("additionalProperties").is_none());
+    assert_eq!(gm_params["type"], "OBJECT");
+    assert_eq!(gm_params["properties"]["limit"]["nullable"], true);
+    assert_eq!(gm_params["properties"]["query"]["type"], "STRING");
+    assert_eq!(body["contents"][1]["role"], "model");
+    let fc = body["contents"][1]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|p| p.get("functionCall"))
+        .expect("model functionCall part");
+    assert_eq!(fc["name"], "vault.query");
+    assert_eq!(fc["args"]["query"], "bank");
+    let fr = body["contents"][2]["parts"][0]["functionResponse"].clone();
+    assert_eq!(body["contents"][2]["role"], "user");
+    assert_eq!(fr["name"], "vault.query");
+    assert!(fr["response"].is_object());
+}
+
+#[test]
+fn tool_response_parsing_for_four_protocols_extracts_calls_and_usage() {
+    use super::{parse_tool_protocol_response, AiToolCall};
+
+    let tools = ai_tool_fixture_tools();
+    let expected_args = json!({"query": "x"});
+
+    let raws = [
+        (
+            AiProviderProtocol::OllamaNative,
+            r#"{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c_ollama","function":{"name":"vault.query","arguments":{"query":"x"}}}]},"prompt_eval_count":11,"eval_count":7}"#,
+            "c_ollama",
+            11u64,
+            7u64,
+            18u64,
+        ),
+        (
+            AiProviderProtocol::OpenaiCompat,
+            r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_openai","type":"function","function":{"name":"vault.query","arguments":"{\"query\":\"x\"}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#,
+            "c_openai",
+            10,
+            5,
+            15,
+        ),
+        (
+            AiProviderProtocol::Anthropic,
+            r#"{"content":[{"type":"text","text":"looking"},{"type":"tool_use","id":"toolu_1","name":"vault.query","input":{"query":"x"}}],"usage":{"input_tokens":3,"output_tokens":4}}"#,
+            "toolu_1",
+            3,
+            4,
+            7,
+        ),
+        (
+            AiProviderProtocol::Gemini,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"vault.query","args":{"query":"x"}}}]}}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2,"totalTokenCount":11}}"#,
+            "call_0",
+            9,
+            2,
+            11,
+        ),
+    ];
+
+    for (protocol, raw_json, id, pt, ct, tt) in raws {
+        let raw = mock_http_json_response(raw_json);
+        let parsed = parse_tool_protocol_response(protocol, &raw, &tools).unwrap();
+        assert_eq!(
+            parsed.tool_calls,
+            vec![AiToolCall {
+                id: id.to_string(),
+                name: "vault.query".to_string(),
+                arguments: expected_args.clone(),
+            }],
+            "protocol={protocol:?}"
+        );
+        assert!(!parsed.thinking_fallback);
+        assert_eq!(
+            (parsed.prompt_tokens, parsed.completion_tokens, parsed.total_tokens),
+            (pt, ct, tt),
+            "protocol={protocol:?}"
+        );
+    }
+}
+
+#[test]
+fn ollama_two_phase_never_mixes_tools_and_format_and_clamps_num_ctx() {
+    use super::{
+        build_final_draft_http_request, build_tool_http_request,
+        build_tool_http_request_with_config, OLLAMA_TOOL_MAX_NUM_CTX,
+        OLLAMA_TOOL_MIN_NUM_CTX,
+    };
+
+    let tools = ai_tool_fixture_tools();
+    let messages = ai_tool_fixture_messages();
+    let wire = build_tool_http_request(
+        AiProviderProtocol::OllamaNative,
+        "127.0.0.1",
+        11434,
+        "",
+        "qwen3:8b",
+        "system",
+        &messages,
+        &tools,
+        256,
+        None,
+    )
+    .unwrap();
+    let body = wire_json_body(&wire);
+    assert!(body.get("tools").is_some());
+    assert!(body.get("format").is_none());
+    assert!(body.get("response_format").is_none());
+    let num_ctx = body["options"]["num_ctx"].as_u64().unwrap();
+    assert!(num_ctx >= u64::from(OLLAMA_TOOL_MIN_NUM_CTX));
+    assert!(num_ctx <= u64::from(OLLAMA_TOOL_MAX_NUM_CTX));
+    assert_eq!(num_ctx, 16384);
+
+    // 可配置但硬夹取上限 32768 / 下限 16384。
+    let high_wire = build_tool_http_request_with_config(
+        AiProviderProtocol::OllamaNative,
+        "127.0.0.1",
+        11434,
+        "",
+        "qwen3:8b",
+        "system",
+        &messages,
+        &tools,
+        256,
+        None,
+        Some(65536),
+    )
+    .unwrap();
+    assert_eq!(wire_json_body(&high_wire)["options"]["num_ctx"], 32768);
+    let low_wire = build_tool_http_request_with_config(
+        AiProviderProtocol::OllamaNative,
+        "127.0.0.1",
+        11434,
+        "",
+        "qwen3:8b",
+        "system",
+        &messages,
+        &tools,
+        256,
+        None,
+        Some(1024),
+    )
+    .unwrap();
+    assert_eq!(wire_json_body(&low_wire)["options"]["num_ctx"], 16384);
+
+    // 最终草稿：仅带 format，不带 tools / response_format。
+    let schema = json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}, "note": {"type": "string"}},
+        "required": ["ok"]
+    });
+    let draft_wire = build_final_draft_http_request(
+        AiProviderProtocol::OllamaNative,
+        "127.0.0.1",
+        11434,
+        "",
+        "qwen3:8b",
+        "system",
+        "write draft",
+        &schema,
+        512,
+        None,
+    )
+    .unwrap();
+    let draft = wire_json_body(&draft_wire);
+    assert_eq!(draft["format"], schema);
+    assert!(draft.get("tools").is_none());
+    assert!(draft.get("response_format").is_none());
+
+    // 其它协议草稿各自使用结构化输出字段，且绝不带 tools。
+    let oa = wire_json_body(
+        &build_final_draft_http_request(
+            AiProviderProtocol::OpenaiCompat,
+            "api.example.com",
+            443,
+            "/v1",
+            "gpt-x",
+            "s",
+            "u",
+            &schema,
+            512,
+            Some("k"),
+        )
+        .unwrap(),
+    );
+    assert!(oa["response_format"]["json_schema"]["schema"].is_object());
+    assert!(oa.get("tools").is_none());
+    let an = wire_json_body(
+        &build_final_draft_http_request(
+            AiProviderProtocol::Anthropic,
+            "api.anthropic.com",
+            443,
+            "/v1",
+            "claude-x",
+            "s",
+            "u",
+            &schema,
+            512,
+            Some("k"),
+        )
+        .unwrap(),
+    );
+    assert!(an["output_config"]["format"]["schema"].is_object());
+    assert!(an.get("tools").is_none());
+    let gm = wire_json_body(
+        &build_final_draft_http_request(
+            AiProviderProtocol::Gemini,
+            "generativelanguage.googleapis.com",
+            443,
+            "/v1beta",
+            "gemini-x",
+            "s",
+            "u",
+            &schema,
+            512,
+            Some("k"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(gm["generationConfig"]["responseMimeType"], "application/json");
+    assert!(gm["generationConfig"]["responseSchema"].is_object());
+    assert!(gm.get("tools").is_none());
+
+    // :cloud 硬拦在工具轮构建入口同样生效。
+    let err = match build_tool_http_request(
+        AiProviderProtocol::OllamaNative,
+        "127.0.0.1",
+        11434,
+        "",
+        "qwen3:cloud",
+        "system",
+        &messages,
+        &tools,
+        256,
+        None,
+    ) {
+        Ok(_) => panic!("cloud model must be blocked"),
+        Err(err) => err,
+    };
+    assert_eq!(err.detail.as_deref(), Some("OLLAMA_CLOUD_MODEL_BLOCKED"));
+}
+
+#[test]
+fn thinking_json_fallback_extracts_valid_call_rejects_unknown_and_keeps_single_step() {
+    use super::{parse_tool_protocol_response, AiToolCall};
+
+    let tools = ai_tool_fixture_tools();
+    let parse = |raw_json: &str| {
+        let raw = mock_http_json_response(raw_json);
+        parse_tool_protocol_response(AiProviderProtocol::OllamaNative, &raw, &tools).unwrap()
+    };
+
+    // 1) 正文 fenced json 合法抽取。
+    let fenced = parse(
+        r#"{"message":{"content":"```json\n{\"name\":\"vault.query\",\"arguments\":{\"query\":\"from-fence\"}}\n```"}}"#,
+    );
+    assert!(fenced.thinking_fallback);
+    assert_eq!(
+        fenced.tool_calls,
+        vec![AiToolCall {
+            id: "fallback_0".to_string(),
+            name: "vault.query".to_string(),
+            arguments: json!({"query": "from-fence"}),
+        }]
+    );
+
+    // 2) message.thinking 原始 {"tool":...} 合法抽取。
+    let thinking = parse(
+        r#"{"message":{"content":"","thinking":"I should call {\"tool\":\"vault.query\",\"arguments\":{\"query\":\"from-thinking\"}} now"}}"#,
+    );
+    assert!(thinking.thinking_fallback);
+    assert_eq!(thinking.tool_calls.len(), 1);
+    assert_eq!(thinking.tool_calls[0].name, "vault.query");
+    assert_eq!(thinking.tool_calls[0].arguments["query"], "from-thinking");
+
+    // 3) 未知工具（即使不在白名单）拒绝提升。
+    let unknown_tool = parse(
+        r#"{"message":{"content":"{\"name\":\"vault.delete\",\"arguments\":{}}","thinking":"{\"tool\":\"vault.query\",\"arguments\":{\"query\":\"sneaky\"}}"}}"#,
+    );
+    // thinking 中的合法调用仍可作为兜底；正文未知工具不提升。
+    assert!(unknown_tool.thinking_fallback);
+    assert_eq!(unknown_tool.tool_calls.len(), 1);
+    assert_eq!(unknown_tool.tool_calls[0].name, "vault.query");
+    let unknown_only = parse(
+        r#"{"message":{"content":"{\"name\":\"vault.delete\",\"arguments\":{}}"}}"#,
+    );
+    assert!(unknown_only.tool_calls.is_empty());
+    assert!(!unknown_only.thinking_fallback);
+
+    // 4) 未知字段 / 类型不符 / 缺必填都不提升。
+    for bad in [
+        r#"{"message":{"content":"{\"name\":\"vault.query\",\"arguments\":{\"query\":\"x\",\"evil\":1}}"}}"#,
+        r#"{"message":{"content":"{\"name\":\"vault.query\",\"arguments\":{\"query\":\"x\",\"limit\":\"not-int\"}}"}}"#,
+        r#"{"message":{"content":"{\"name\":\"vault.query\",\"arguments\":{\"limit\":1}}"}}"#,
+        r#"{"message":{"content":"{\"name\":\"vault.query\"}"}}"#,
+    ] {
+        let rejected = parse(bad);
+        assert!(rejected.tool_calls.is_empty(), "must reject: {bad}");
+        assert!(!rejected.thinking_fallback);
+    }
+
+    // 5) 原生多 tool_calls 只保留首个（Serial-Only）。
+    let multiple = parse(
+        r#"{"message":{"content":"","tool_calls":[{"function":{"name":"vault.query","arguments":{"query":"first"}}},{"function":{"name":"vault.scan","arguments":{}}},{"function":{"name":"vault.compile","arguments":{}}}]}}"#,
+    );
+    assert_eq!(multiple.tool_calls.len(), 1);
+    assert_eq!(multiple.tool_calls[0].name, "vault.query");
+    assert_eq!(multiple.tool_calls[0].arguments["query"], "first");
+    assert!(!multiple.thinking_fallback);
+
+    // 6) 正文多个候选同样只提升首个。
+    let multi_text = parse(
+        r#"{"message":{"content":"{\"name\":\"vault.query\",\"arguments\":{\"query\":\"one\"}} {\"name\":\"vault.query\",\"arguments\":{\"query\":\"two\"}}"}}"#,
+    );
+    assert!(multi_text.thinking_fallback);
+    assert_eq!(multi_text.tool_calls.len(), 1);
+    assert_eq!(multi_text.tool_calls[0].arguments["query"], "one");
+}

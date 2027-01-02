@@ -7,6 +7,7 @@
 //! * Ollama 探活永远只碰 `127.0.0.1`，且总预算 `<= 500ms`。
 
 pub mod airlock;
+pub mod orchestrator;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
@@ -2847,30 +2848,9 @@ fn handle_inward_search_command(
     }
 }
 
-/// 构造仅含脱敏元数据计数与分组名称的安全系统上下文（绝不读取任何密码/私钥/卡号/邮件正文/OTP）。
-fn build_safe_vault_context_summary(session: &VaultSession) -> String {
-    let entities = load_entities(session.db.conn()).unwrap_or_default();
-    let groups = load_groups(session.db.conn()).unwrap_or_default();
-    let active_count = entities.iter().filter(|e| e.archived_at.is_none()).count();
-    let risk_count = entities
-        .iter()
-        .filter(|e| {
-            e.archived_at.is_none()
-                && matches!(e.status, RiskStatus::Banned | RiskStatus::RiskHold)
-        })
-        .count();
-    let group_names: Vec<&str> = groups.values().take(12).map(|g| g.name.as_str()).collect();
-    format!(
-        "你是 Anchor Vault 本地离线安全助手。当前金库脱敏元数据摘要：活跃实体 {} 个，高风险/受限实体 {} 个，分组 {} 个（{}）。禁止要求或输出任何明文密码、私钥、卡号、CVV 或验证码；请用简洁中文给出可执行建议（可推荐 /audit、/risk、/ip、/history、/mail-scan、/search）。",
-        active_count,
-        risk_count,
-        groups.len(),
-        if group_names.is_empty() {
-            "默认分组".to_string()
-        } else {
-            group_names.join("、")
-        }
-    )
+/// WO-AG-02：仅投影匿名子图（E1/E2…）与计数；真实分组名/display_name/属性绝不出现在系统上下文。
+fn build_safe_vault_context_summary(session: &VaultSession, query: &str) -> String {
+    orchestrator::build_safe_vault_context(session, query)
 }
 
 /// 控制台默认本地模型端口（tracing / 生产命令层统一走此常量）。
@@ -2882,13 +2862,15 @@ pub(crate) const DEFAULT_OLLAMA_PORT: u16 = ollama::DEFAULT_OLLAMA_PORT;
 pub(crate) enum ConsoleTurnPlan {
     Ready(ConsoleRunResponse),
     Provider {
-        prepared: crate::core::ai_provider::PreparedAiInvocation,
+        prepared: crate::core::ai_provider::PreparedAiToolInvocation,
+        context: orchestrator::ProviderAgentContext,
         prompt: String,
         probe_status: OllamaProbeStatus,
         preview: String,
         redacted_count: u32,
         now_ms: i64,
         route_note: Option<String>,
+        request_session_id: Option<String>,
     },
     Ollama {
         ollama_port: u16,
@@ -2906,15 +2888,7 @@ pub(crate) enum ConsoleTurnPlan {
 /// WO-AG-01 P0-3：控制台三段式「阶段 2（锁外执行）」产物，不触碰 `VaultSession`。
 pub(crate) enum ExecutedConsoleTurn {
     Ready(ConsoleRunResponse),
-    Provider {
-        executed: crate::core::ai_provider::ExecutedAiInvocation,
-        prompt: String,
-        probe_status: OllamaProbeStatus,
-        preview: String,
-        redacted_count: u32,
-        now_ms: i64,
-        route_note: Option<String>,
-    },
+    Provider(Box<orchestrator::ProviderAgentResult>),
     Ollama {
         chat: ollama::OllamaChatResult,
         probe_status: OllamaProbeStatus,
@@ -3002,15 +2976,14 @@ fn console_deterministic_tail(
 }
 
 /// WO-AG-01 P0-3：控制台三段式「阶段 1（短持锁预备）」。
-/// 负责探活 / Airlock 脱敏 / 确定性工具与斜杠路由 / 默认 Provider 预备（含 P0-4 本地零出境硬阻断）。
-/// 不发起任何 AI 推理 HTTP、不写 `ai_sessions` 行。注：Ollama `/api/tags` 探活（<=220ms 预算）
-/// 仍在此阶段锁内执行（既定现状 / 已知残余风险，正式 `/api/chat` 与 Provider 推理均在阶段 2 锁外）。
+/// 零 socket：Ollama 探活必须由调用方在锁外完成并把 `probe` 传入；Airlock 脱敏 / 确定性路由 /
+/// 默认 Provider 预备（含 P0-4 本地零出境硬阻断）均不写 `ai_sessions` 行。
 pub(crate) fn prepare_console_turn(
     session: &mut VaultSession,
     request: &ConsoleRunRequest,
     ollama_port: u16,
+    probe: crate::ipc::ProbeOllamaResponse,
 ) -> Result<ConsoleTurnPlan, crate::ipc::IpcError> {
-    let probe = ollama::probe_ollama_port(ollama_port);
     let redacted =
         redact_payload_with_airlock(session, &request.prompt, request.current_slots.as_ref());
     let redacted_count = redacted.redacted_count;
@@ -3159,25 +3132,27 @@ pub(crate) fn prepare_console_turn(
                     default_provider.name
                 ));
             }
-            let safe_ctx = build_safe_vault_context_summary(session);
-            // P0-3：阶段 1 只预备（不写 ai_sessions 行，session_id 留空），正式推理搬到锁外阶段 2。
-            match crate::core::ai_provider::prepare_provider_invocation(
+            let safe_ctx = build_safe_vault_context_summary(session, prompt);
+            // WO-AG-02：默认 Provider 一律进入受控多步工具循环（首轮仅在锁内预备，不写 ai_sessions 行）。
+            match orchestrator::prepare_provider_agent_context(
                 session,
                 &default_provider,
                 &safe_ctx,
                 prompt,
-                None,
+                request.session_id.as_deref(),
                 now_ms,
             ) {
-                Ok(prepared) => {
+                Ok((prepared, context)) => {
                     return Ok(ConsoleTurnPlan::Provider {
                         prepared,
+                        context,
                         prompt: prompt.to_string(),
                         probe_status: probe.status,
                         preview,
                         redacted_count,
                         now_ms,
                         route_note,
+                        request_session_id: request.session_id.clone(),
                     });
                 }
                 Err(err)
@@ -3225,7 +3200,7 @@ pub(crate) fn prepare_console_turn(
     // 自然语言本地 Agent 推理（阶段 2 锁外执行）：仅当 127.0.0.1 Ollama 探活在线时交给阶段 2 发起脱敏 /api/chat；
     // 离线则由 console_deterministic_tail 在阶段 1 直接给出确定性提示。
     if probe.status == OllamaProbeStatus::Online {
-        let safe_ctx = build_safe_vault_context_summary(session);
+        let safe_ctx = build_safe_vault_context_summary(session, prompt);
         let active_otps = airlock::collect_active_mail_otps(session, now_ms);
         return Ok(ConsoleTurnPlan::Ollama {
             ollama_port,
@@ -3252,23 +3227,29 @@ pub(crate) fn execute_console_turn(plan: ConsoleTurnPlan) -> ExecutedConsoleTurn
         ConsoleTurnPlan::Ready(response) => ExecutedConsoleTurn::Ready(response),
         ConsoleTurnPlan::Provider {
             prepared,
+            context,
             prompt,
             probe_status,
             preview,
             redacted_count,
             now_ms,
             route_note,
+            request_session_id,
         } => {
-            let executed = crate::core::ai_provider::execute_prepared_invocation(prepared);
-            ExecutedConsoleTurn::Provider {
-                executed,
-                prompt,
-                probe_status,
-                preview,
-                redacted_count,
-                now_ms,
-                route_note,
-            }
+            let result = orchestrator::execute_provider_turn_single(
+                prepared,
+                context,
+                orchestrator::ProviderConsoleMeta {
+                    prompt,
+                    probe_status,
+                    preview,
+                    redacted_count,
+                    now_ms,
+                    route_note,
+                    request_session_id,
+                },
+            );
+            ExecutedConsoleTurn::Provider(Box::new(result))
         }
         ConsoleTurnPlan::Ollama {
             ollama_port,
@@ -3313,101 +3294,7 @@ pub(crate) fn finalize_console_turn(
     use crate::core::storage::sqlcipher::repo::ai_provider as repo_ai;
     match executed {
         ExecutedConsoleTurn::Ready(response) => Ok(response),
-        ExecutedConsoleTurn::Provider {
-            executed,
-            prompt,
-            probe_status,
-            preview,
-            redacted_count,
-            now_ms,
-            route_note,
-        } => {
-            let provider_id = executed.provider.id.clone();
-            let provider_name = executed.provider.name.clone();
-            let protocol = executed.provider.protocol.as_str();
-            let model_id = executed.provider.model_id.clone();
-            // 阶段 3 才创建/触碰 ai_sessions 行（阶段 1 不落库）；sid 回填进 executed 供 Trace 关联。
-            let sid = repo_ai::create_or_touch_ai_session(
-                &session.db,
-                None,
-                &preview,
-                Some(&provider_id),
-                Some(&model_id),
-                now_ms,
-            )
-            .ok();
-            let mut executed = executed;
-            executed.session_id = sid.clone();
-            match crate::core::ai_provider::finalize_ai_invocation(session, executed, now_ms) {
-                Ok(chat) => {
-                    let total_redacted = redacted_count.max(chat.airlock_redacted_count);
-                    if let Some(sid) = sid.as_deref() {
-                        let _ = repo_ai::append_sanitized_ai_message(
-                            &session.db,
-                            sid,
-                            "user",
-                            &chat.sanitized_prompt,
-                            total_redacted,
-                            now_ms,
-                        );
-                        let _ = repo_ai::append_sanitized_ai_message(
-                            &session.db,
-                            sid,
-                            "assistant",
-                            &chat.text,
-                            0,
-                            now_ms + 1,
-                        );
-                    }
-                    let mut trace_steps = Vec::new();
-                    if let Some(note) = route_note.as_deref() {
-                        trace_steps.push(note.to_string());
-                    }
-                    trace_steps.push(format!(
-                        "01 PROVIDER name={} protocol={} tier={}",
-                        provider_name, protocol, chat.route_tier
-                    ));
-                    trace_steps.push(format!("02 REDACT blocked={total_redacted}"));
-                    trace_steps.push(format!(
-                        "03 INFER model={} latency={}ms tokens={}({}+{}) cred_fp={}",
-                        chat.model_id,
-                        chat.latency_ms,
-                        chat.total_tokens,
-                        chat.prompt_tokens,
-                        chat.completion_tokens,
-                        chat.cred_sha256_prefix.as_deref().unwrap_or("none")
-                    ));
-                    for line in chat.text.lines().filter(|l| !l.trim().is_empty()).take(10) {
-                        trace_steps.push(format!("04 REPLY {}", line.trim()));
-                    }
-                    Ok(ConsoleRunResponse {
-                        schema_version: "v1".to_string(),
-                        action: ConsoleActionKind::PreflightGuidance,
-                        degrade_tier: ConsoleDegradeTier::LocalRules,
-                        ollama_status: probe_status,
-                        redacted_count: total_redacted,
-                        airgap_payload_preview: preview,
-                        trace_steps,
-                        summary: format!(
-                            "[{} · {} · Airlock 脱敏 {total_redacted} 处] {}",
-                            provider_name, chat.model_id, chat.text
-                        ),
-                        diffs: Vec::new(),
-                        can_inject: false,
-                    })
-                }
-                Err(err) => {
-                    // Provider 推理失败（网络/解析/鉴权）：优雅降级至确定性尾链并留痕。
-                    let mut response =
-                        console_deterministic_tail(probe_status, &prompt, preview, redacted_count);
-                    prepend_route_note(&mut response, route_note.as_deref());
-                    response
-                        .trace_steps
-                        .push(format!("05 PROVIDER_FALLBACK error={}", err.message));
-                    Ok(response)
-                }
-            }
-        }
+        ExecutedConsoleTurn::Provider(result) => orchestrator::finalize_provider_agent(session, *result),
         ExecutedConsoleTurn::Ollama {
             chat,
             probe_status,
@@ -3519,432 +3406,14 @@ pub(crate) fn run_console_command_with_ollama_port(
     request: &ConsoleRunRequest,
     ollama_port: u16,
 ) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
-    let executed = match prepare_console_turn(session, request, ollama_port)? {
+    let probe = ollama::probe_ollama_port(ollama_port);
+    let executed = match prepare_console_turn(session, request, ollama_port, probe)? {
         ConsoleTurnPlan::Ready(response) => return Ok(response),
         plan => execute_console_turn(plan),
     };
     finalize_console_turn(session, executed)
 }
 
-// ---------------------------------------------------------------------------
-// Wave R4-14 · L1 多步编排死循环熔断器与 Schema 缺参自纠护栏
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum L1BreakerReason {
-    DuplicateToolCallLoop {
-        tool_name: String,
-        args_hash: String,
-    },
-    ConsecutiveSchemaFailures {
-        count: u32,
-        last_error: String,
-    },
-    MaxStepsReached {
-        max_steps: usize,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum L1StepDirective {
-    Execute {
-        tool_name: String,
-        args_hash: String,
-    },
-    FeedSchemaCorrection {
-        feedback: String,
-    },
-    CircuitBreak {
-        reason: L1BreakerReason,
-        gathered_summary: String,
-        user_guidance: String,
-    },
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq)]
-pub enum L1ModelAction {
-    ToolCall { tool_name: String, args: Value },
-    FinalAnswer(String),
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum L1ToolError {
-    SchemaInvalid(String),
-    ExecutionFailed(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct L1OrchestrationOutcome {
-    pub steps_executed: usize,
-    pub breaker: Option<L1BreakerReason>,
-    pub final_reply: Option<String>,
-    pub gathered_summary: String,
-    pub user_guidance: Option<String>,
-    pub trace: Vec<String>,
-}
-
-fn canonicalize_json(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut sorted_keys: Vec<&String> = map.keys().collect();
-            sorted_keys.sort();
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for key in sorted_keys {
-                if let Some(v) = map.get(key) {
-                    out.insert(key.clone(), canonicalize_json(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
-        other => other.clone(),
-    }
-}
-
-/// 计算 `(tool_name, sha256(canonical_args_json))` 确定性调用签名（忽略对象键顺序差异）。
-pub fn compute_l1_tool_call_signature(tool_name: &str, args: &Value) -> (String, String) {
-    use sha2::{Digest, Sha256};
-
-    let normalized_name = tool_name.trim().to_string();
-    let canonical = serde_json::to_string(&canonicalize_json(args)).unwrap_or_default();
-    let mut hasher = Sha256::new();
-    hasher.update(canonical.as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    (normalized_name, hex)
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct L1OrchestrationGuard {
-    last_call_sig: Option<(String, String)>,
-    consecutive_identical_calls: u32,
-    consecutive_schema_failures: u32,
-    schema_self_correction_sent: bool,
-    gathered_readonly_results: Vec<String>,
-}
-
-impl L1OrchestrationGuard {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn summarize_gathered(&self) -> String {
-        if self.gathered_readonly_results.is_empty() {
-            "暂无已收集的只读中间结果".to_string()
-        } else {
-            self.gathered_readonly_results.join(" | ")
-        }
-    }
-
-    pub fn record_readonly_result(&mut self, summary: impl Into<String>) {
-        self.consecutive_schema_failures = 0;
-        self.schema_self_correction_sent = false;
-        let text = summary.into();
-        if !text.trim().is_empty() {
-            self.gathered_readonly_results.push(text);
-        }
-    }
-
-    /// 每次工具调用前检核：连续 2 次相同 `(tool_name, args_hash)` 立即触发死循环熔断。
-    pub fn before_tool_call(&mut self, tool_name: &str, args: &Value) -> L1StepDirective {
-        let (name, args_hash) = compute_l1_tool_call_signature(tool_name, args);
-        if self.last_call_sig.as_ref() == Some(&(name.clone(), args_hash.clone())) {
-            self.consecutive_identical_calls = self.consecutive_identical_calls.saturating_add(1);
-            if self.consecutive_identical_calls >= 2 {
-                let gathered_summary = self.summarize_gathered();
-                let short_hash = args_hash[..12.min(args_hash.len())].to_string();
-                return L1StepDirective::CircuitBreak {
-                    reason: L1BreakerReason::DuplicateToolCallLoop {
-                        tool_name: name.clone(),
-                        args_hash,
-                    },
-                    gathered_summary: gathered_summary.clone(),
-                    user_guidance: format!(
-                        "检测到连续重复调用 `{name}` (args_hash={short_hash})，已触发死循环熔断并返回已收集只读结果：{gathered_summary}"
-                    ),
-                };
-            }
-        } else {
-            self.last_call_sig = Some((name.clone(), args_hash.clone()));
-            self.consecutive_identical_calls = 1;
-        }
-        L1StepDirective::Execute {
-            tool_name: name,
-            args_hash,
-        }
-    }
-
-    /// 工具参数 Schema 校验失败处理：首次回喂精简缺参/类型错误提示自纠；连续 3 次失败立即熔断交由用户。
-    pub fn on_schema_validation_error(
-        &mut self,
-        tool_name: &str,
-        missing_or_invalid: &str,
-    ) -> L1StepDirective {
-        self.consecutive_schema_failures = self.consecutive_schema_failures.saturating_add(1);
-        if self.consecutive_schema_failures >= 3 {
-            let gathered_summary = self.summarize_gathered();
-            return L1StepDirective::CircuitBreak {
-                reason: L1BreakerReason::ConsecutiveSchemaFailures {
-                    count: self.consecutive_schema_failures,
-                    last_error: missing_or_invalid.to_string(),
-                },
-                gathered_summary,
-                user_guidance: format!(
-                    "模型连续 {} 次调用 `{tool_name}` 触发参数 Schema 校验失败（{missing_or_invalid}），已熔断退出；请补充缺失参数或改用结构化斜杠命令。",
-                    self.consecutive_schema_failures
-                ),
-            };
-        }
-
-        if !self.schema_self_correction_sent {
-            self.schema_self_correction_sent = true;
-            return L1StepDirective::FeedSchemaCorrection {
-                feedback: format!(
-                    "工具 `{tool_name}` 输入 Schema 校验失败：{missing_or_invalid}。请仅补齐缺失字段或修正字段类型后重试一次。"
-                ),
-            };
-        }
-
-        L1StepDirective::FeedSchemaCorrection {
-            feedback: format!(
-                "工具 `{tool_name}` 参数仍不符合 Schema：{missing_or_invalid}。若下一次仍失败将触发熔断并交由用户处理。"
-            ),
-        }
-    }
-}
-
-/// 运行受熔断器保护的 L1 多步编排循环（支持死循环熔断与 Schema 缺参自纠/3 次熔断）。
-#[allow(dead_code)]
-pub fn run_l1_orchestration_loop<FStep, FExec>(
-    max_steps: usize,
-    mut next_model_action: FStep,
-    mut execute_tool: FExec,
-) -> L1OrchestrationOutcome
-where
-    FStep: FnMut(usize, Option<&str>) -> L1ModelAction,
-    FExec: FnMut(&str, &Value) -> Result<String, L1ToolError>,
-{
-    let cap = max_steps.max(1);
-    let mut guard = L1OrchestrationGuard::new();
-    let mut feedback: Option<String> = None;
-    let mut trace = Vec::new();
-    let mut steps_executed = 0usize;
-
-    for step in 1..=cap {
-        steps_executed = step;
-        match next_model_action(step, feedback.take().as_deref()) {
-            L1ModelAction::FinalAnswer(reply) => {
-                trace.push(format!("STEP {step:02} FINAL_ANSWER"));
-                return L1OrchestrationOutcome {
-                    steps_executed,
-                    breaker: None,
-                    final_reply: Some(reply),
-                    gathered_summary: guard.summarize_gathered(),
-                    user_guidance: None,
-                    trace,
-                };
-            }
-            L1ModelAction::ToolCall { tool_name, args } => {
-                match guard.before_tool_call(&tool_name, &args) {
-                    L1StepDirective::CircuitBreak {
-                        reason,
-                        gathered_summary,
-                        user_guidance,
-                    } => {
-                        trace.push(format!("STEP {step:02} CIRCUIT_BREAK duplicate={tool_name}"));
-                        return L1OrchestrationOutcome {
-                            steps_executed,
-                            breaker: Some(reason),
-                            final_reply: None,
-                            gathered_summary,
-                            user_guidance: Some(user_guidance),
-                            trace,
-                        };
-                    }
-                    L1StepDirective::Execute {
-                        tool_name: name,
-                        args_hash,
-                    } => {
-                        let short_hash = &args_hash[..12.min(args_hash.len())];
-                        match execute_tool(&name, &args) {
-                            Ok(result_summary) => {
-                                trace.push(format!(
-                                    "STEP {step:02} TOOL_OK name={name} hash={short_hash}"
-                                ));
-                                guard.record_readonly_result(result_summary);
-                            }
-                            Err(L1ToolError::SchemaInvalid(err_msg)) => {
-                                // 参数校验未通过的调用不计为合法重复工具调用基线，允许模型修正同一工具。
-                                guard.last_call_sig = None;
-                                guard.consecutive_identical_calls = 0;
-                                match guard.on_schema_validation_error(&name, &err_msg) {
-                                    L1StepDirective::FeedSchemaCorrection { feedback: fb } => {
-                                        trace.push(format!(
-                                            "STEP {step:02} SCHEMA_RETRY name={name} count={}",
-                                            guard.consecutive_schema_failures
-                                        ));
-                                        feedback = Some(fb);
-                                    }
-                                    L1StepDirective::CircuitBreak {
-                                        reason,
-                                        gathered_summary,
-                                        user_guidance,
-                                    } => {
-                                        trace.push(format!(
-                                            "STEP {step:02} CIRCUIT_BREAK schema_failures={}",
-                                            guard.consecutive_schema_failures
-                                        ));
-                                        return L1OrchestrationOutcome {
-                                            steps_executed,
-                                            breaker: Some(reason),
-                                            final_reply: None,
-                                            gathered_summary,
-                                            user_guidance: Some(user_guidance),
-                                            trace,
-                                        };
-                                    }
-                                    L1StepDirective::Execute { .. } => {}
-                                }
-                            }
-                            Err(L1ToolError::ExecutionFailed(err_msg)) => {
-                                trace.push(format!("STEP {step:02} TOOL_ERR name={name}"));
-                                feedback = Some(format!("工具 `{name}` 执行失败：{err_msg}"));
-                            }
-                        }
-                    }
-                    L1StepDirective::FeedSchemaCorrection { feedback: fb } => {
-                        feedback = Some(fb);
-                    }
-                }
-            }
-        }
-    }
-
-    let gathered_summary = guard.summarize_gathered();
-    trace.push(format!("MAX_STEPS reached={cap}"));
-    L1OrchestrationOutcome {
-        steps_executed,
-        breaker: Some(L1BreakerReason::MaxStepsReached { max_steps: cap }),
-        final_reply: None,
-        gathered_summary: gathered_summary.clone(),
-        user_guidance: Some(format!(
-            "已达到最大编排步数上限（{cap}），返回当前已收集只读结果：{gathered_summary}"
-        )),
-        trace,
-    }
-}
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod r4_14_orchestration_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn l1_circuit_breaker_trips_on_two_consecutive_identical_calls() {
-        let mut exec_count = 0usize;
-        let outcome = run_l1_orchestration_loop(
-            6,
-            |step, _fb| match step {
-                1 => L1ModelAction::ToolCall {
-                    tool_name: "vault.query".to_string(),
-                    args: json!({ "mode": "audit", "limit": 5 }),
-                },
-                // 键顺序不同但规范化 JSON 哈希一致，须在第 2 步立即触发死循环熔断
-                _ => L1ModelAction::ToolCall {
-                    tool_name: "vault.query".to_string(),
-                    args: json!({ "limit": 5, "mode": "audit" }),
-                },
-            },
-            |_name, _args| {
-                exec_count += 1;
-                Ok("audit_score=92".to_string())
-            },
-        );
-
-        assert_eq!(exec_count, 1, "second identical call must be blocked before execution");
-        assert_eq!(outcome.steps_executed, 2);
-        assert!(matches!(
-            outcome.breaker,
-            Some(L1BreakerReason::DuplicateToolCallLoop { ref tool_name, .. }) if tool_name == "vault.query"
-        ));
-        assert!(outcome.gathered_summary.contains("audit_score=92"));
-        assert!(outcome
-            .user_guidance
-            .as_deref()
-            .unwrap_or_default()
-            .contains("死循环熔断"));
-    }
-
-    #[test]
-    fn l1_schema_error_feeds_correction_and_trips_on_three_consecutive_failures() {
-        let mut feedbacks: Vec<String> = Vec::new();
-        let outcome = run_l1_orchestration_loop(
-            6,
-            |_step, fb| {
-                if let Some(msg) = fb {
-                    feedbacks.push(msg.to_string());
-                }
-                L1ModelAction::ToolCall {
-                    tool_name: "vault.query".to_string(),
-                    args: json!({ "limit": "bad_type" }),
-                }
-            },
-            |_name, _args| Err(L1ToolError::SchemaInvalid("missing required field: mode".to_string())),
-        );
-
-        assert_eq!(outcome.steps_executed, 3, "must exit deterministically on 3rd failure");
-        assert_eq!(feedbacks.len(), 2, "must feed correction after failure 1 and 2");
-        assert!(feedbacks[0].contains("missing required field: mode"));
-        assert!(matches!(
-            outcome.breaker,
-            Some(L1BreakerReason::ConsecutiveSchemaFailures { count: 3, .. })
-        ));
-        assert!(outcome
-            .user_guidance
-            .as_deref()
-            .unwrap_or_default()
-            .contains("missing required field: mode"));
-    }
-
-    #[test]
-    fn l1_schema_error_recovers_after_single_self_correction() {
-        let outcome = run_l1_orchestration_loop(
-            5,
-            |step, fb| match step {
-                1 => L1ModelAction::ToolCall {
-                    tool_name: "vault.query".to_string(),
-                    args: json!({}),
-                },
-                2 => {
-                    assert!(fb.is_some(), "step 2 should receive schema correction feedback");
-                    L1ModelAction::ToolCall {
-                        tool_name: "vault.query".to_string(),
-                        args: json!({ "mode": "billing" }),
-                    }
-                }
-                _ => L1ModelAction::FinalAnswer("本月续费汇总完成".to_string()),
-            },
-            |_name, args| {
-                if args.get("mode").and_then(Value::as_str).is_none() {
-                    Err(L1ToolError::SchemaInvalid("missing required field: mode".to_string()))
-                } else {
-                    Ok("billing_items=3".to_string())
-                }
-            },
-        );
-
-        assert_eq!(outcome.breaker, None);
-        assert_eq!(outcome.steps_executed, 3);
-        assert_eq!(outcome.final_reply.as_deref(), Some("本月续费汇总完成"));
-        assert!(outcome.gathered_summary.contains("billing_items=3"));
-    }
-}
