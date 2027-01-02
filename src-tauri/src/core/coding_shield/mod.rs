@@ -166,7 +166,7 @@ impl CodingToolId {
                 "VS Code Copilot 原生 preToolUse Hook（纯内存判定；阻断时 stdout 单行 permissionDecision=deny JSON + exit 2）。严防工作区 .vscode/settings.json 篡改 chat.tools.autoApprove / chat.useHooks。"
             }
             Self::Hermes => {
-                "条件式外挂 Hook 模板（仅人工安装，须对脚本/桥做 SHA-256 钉选并强制 HERMES_SAFE_MODE=1）。子代理拥有独立权限，且无互动 ask 逃逸路径仍须人工兜底；不冒充强隔离。"
+                "条件式外挂 Hook 模板（仅人工安装，须对脚本/桥做 SHA-256 钉选；注意 HERMES_SAFE_MODE=1 会跳过全部外挂与 Shell Hook）。子代理拥有独立权限，且 execute_code 与无互动 ask 逃逸路径仍须人工兜底；不冒充强隔离。"
             }
             Self::OpenCode => {
                 "条件式 Shell Hook 模板（仅人工安装，须对脚本/桥做 SHA-256 钉选）。子代理拥有独立权限，且无互动 ask 逃逸路径仍须人工兜底；不冒充强隔离。"
