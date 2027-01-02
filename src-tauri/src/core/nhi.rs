@@ -734,7 +734,44 @@ pub fn list_nhi_ledger(
     conn: &Connection,
     now_ms: i64,
 ) -> Result<Vec<NhiIdentityDetailDto>, IpcError> {
-    let rows = audit_chain::list_machine_identities(conn)?;
+    list_nhi_ledger_scoped(conn, now_ms, None)
+}
+
+fn identity_visible_in_locked_profile(
+    conn: &Connection,
+    row: &MachineIdentityDto,
+    locked_profile_id: &str,
+) -> bool {
+    let Some(entity_id) = row
+        .owner_entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT 1 FROM entities WHERE id = ?1 AND archived_at IS NULL AND profile_id = ?2 LIMIT 1;",
+        params![entity_id, locked_profile_id],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// 会话档案边界内的 NHI 台账只读投影：绑定档案时仅返回该档案实体拥有的机器身份，
+/// 无主身份与其他档案身份在进入 `build_detail` 前即被裁掉，避免泄露名称、权限或到期信息。
+pub fn list_nhi_ledger_scoped(
+    conn: &Connection,
+    now_ms: i64,
+    locked_profile_id: Option<&str>,
+) -> Result<Vec<NhiIdentityDetailDto>, IpcError> {
+    let mut rows = audit_chain::list_machine_identities(conn)?;
+    if let Some(profile_id) = locked_profile_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rows.retain(|row| identity_visible_in_locked_profile(conn, row, profile_id));
+    }
     Ok(rows
         .into_iter()
         .map(|row| build_detail(conn, row, now_ms))
@@ -755,8 +792,24 @@ pub fn audit_nhi_governance(
     conn: &Connection,
     now_ms: i64,
 ) -> Result<NhiAuditReportDto, IpcError> {
+    audit_nhi_governance_scoped(conn, now_ms, None)
+}
+
+/// 与 `audit_nhi_governance` 同源；绑定档案时在巡检前裁掉其他档案及无主机器身份，
+/// `checked_count` / 风险计数 / findings 均只覆盖当前会话边界。
+pub fn audit_nhi_governance_scoped(
+    conn: &Connection,
+    now_ms: i64,
+    locked_profile_id: Option<&str>,
+) -> Result<NhiAuditReportDto, IpcError> {
     let started = Instant::now();
-    let rows = audit_chain::list_machine_identities(conn)?;
+    let mut rows = audit_chain::list_machine_identities(conn)?;
+    if let Some(profile_id) = locked_profile_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rows.retain(|row| identity_visible_in_locked_profile(conn, row, profile_id));
+    }
     let checked_count = rows.len();
     let mut findings = Vec::new();
     let mut err_count = 0usize;
@@ -1031,14 +1084,9 @@ pub fn build_rotation_playbook(
     conn: &Connection,
     cold: &ColdStore,
     identity_id: &str,
-    _now_ms: i64,
+    now_ms: i64,
 ) -> Result<NhiRotationPlaybookDto, IpcError> {
     let identity = load_machine_identity_by_id(conn, identity_id.trim())?;
-    let av_pointer = canonical_av_pointer(
-        identity.owner_entity_id.as_deref(),
-        &identity.credential_kind,
-    );
-
     let current_fingerprint_prefix = if let Some(eid) = identity.owner_entity_id.as_deref() {
         if let Some(blob_id) = find_active_secret_blob_id(conn, eid, &identity.credential_kind)? {
             cold.get(&blob_id).ok().map(|bytes| {
@@ -1059,6 +1107,55 @@ pub fn build_rotation_playbook(
     } else {
         None
     };
+    build_rotation_playbook_with_identity(conn, identity, current_fingerprint_prefix, now_ms)
+}
+
+/// MCP 只读入口：按归属实体选择最近更新的活跃机器身份，不读取冷块、不返回指纹或任何密料。
+/// 复用与桌面端相同的 `build_rotation_playbook_with_identity` 构造器与双阶段重叠指引。
+pub fn build_rotation_playbook_readonly(
+    conn: &Connection,
+    owner_entity_id: &str,
+    now_ms: i64,
+) -> Result<NhiRotationPlaybookDto, IpcError> {
+    let entity_id = owner_entity_id.trim();
+    if entity_id.is_empty() {
+        return Err(IpcError::invalid_argument(
+            "vault.compile(rotation_playbook) 缺少 entity_id",
+        ));
+    }
+    let entity_visible = conn
+        .query_row(
+            "SELECT 1 FROM entities WHERE id = ?1 AND archived_at IS NULL LIMIT 1;",
+            params![entity_id],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if !entity_visible {
+        return Err(IpcError::not_found(format!(
+            "未找到可用实体: {entity_id}"
+        )));
+    }
+    let identity = audit_chain::list_machine_identities(conn)?
+        .into_iter()
+        .filter(|row| {
+            row.owner_entity_id.as_deref() == Some(entity_id)
+                && !matches!(row.status.as_str(), "revoked" | "archived")
+        })
+        .max_by_key(|row| row.updated_at)
+        .ok_or_else(|| IpcError::not_found(format!("未找到实体 {entity_id} 的可用机器身份")))?;
+    build_rotation_playbook_with_identity(conn, identity, None, now_ms)
+}
+
+fn build_rotation_playbook_with_identity(
+    conn: &Connection,
+    identity: MachineIdentityDto,
+    current_fingerprint_prefix: Option<String>,
+    _now_ms: i64,
+) -> Result<NhiRotationPlaybookDto, IpcError> {
+    let av_pointer = canonical_av_pointer(
+        identity.owner_entity_id.as_deref(),
+        &identity.credential_kind,
+    );
 
     let recommended_scopes = if !identity.observed_scopes.is_empty() {
         identity.observed_scopes.clone()
@@ -1095,7 +1192,7 @@ pub fn build_rotation_playbook(
         NhiRotationStepDto {
             step_no: 2,
             title: "金库原地加密替换密料".to_string(),
-            description: "将新密钥粘贴到下方输入框，金库在内存中完成加密落盘并更新归属实体指针目标，绝不写明文日志。".to_string(),
+            description: "双阶段重叠加注：先在签发端创建新密钥但保留旧密钥仍有效，再把新密钥粘贴到下方输入框，金库在内存中完成加密落盘并更新归属实体指针目标；仅在第 4 步验证成功后才吊销旧密钥，整个重叠窗口绝不自动改密或写明文日志。".to_string(),
             automated: true,
         },
         NhiRotationStepDto {

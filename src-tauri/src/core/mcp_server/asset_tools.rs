@@ -356,6 +356,7 @@ pub fn vault_query_scoped(
         "rotation_impact" => query_rotation_impact(db, args, locked_profile_id)?,
         "overview" => query_overview(db, locked_profile_id)?,
         "env_bindings" => env_bindings_summary_scoped(db, locked_profile_id)?,
+        "nhi_drift" => query_nhi_drift(db, now_ms, locked_profile_id)?,
         "risk_propagation" => {
             let entity_id = args
                 .get("entity_id")
@@ -947,6 +948,95 @@ fn query_rotation_impact(
         "impacted_entities": report.affected_entity_ids,
         "recommended_steps": steps,
     }))
+}
+
+/// NHI 治理只读投影：复用 core/nhi.rs 的巡检与台账聚合，但在进入投影前按会话档案边界裁掉
+/// 其他档案及无主身份；仅返回非敏元数据，不读取冷块、不返回 av:// 指针或任何密料。
+fn query_nhi_drift(
+    db: &SqlCipherDb,
+    now_ms: i64,
+    locked_profile_id: Option<&str>,
+) -> Result<Value, IpcError> {
+    let report = crate::core::nhi::audit_nhi_governance_scoped(
+        db.conn(),
+        now_ms,
+        locked_profile_id,
+    )?;
+    let details =
+        crate::core::nhi::list_nhi_ledger_scoped(db.conn(), now_ms, locked_profile_id)?;
+    let identities: Vec<Value> = details
+        .iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "owner_entity_id": item.owner_entity_id,
+                "display_name": item.display_name,
+                "issuer": item.issuer,
+                "credential_kind": item.credential_kind,
+                "status": item.status,
+                "declared_scopes": item.declared_scopes,
+                "observed_scopes": item.observed_scopes,
+                "unused_declared_scopes": item.unused_declared_scopes,
+                "expires_at_ms": item.expires_at_ms,
+                "last_observed_at_ms": item.last_observed_at_ms,
+                "risk_flags": item.risk_flags.iter().map(|flag| flag.as_str()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let count_kind = |kind: crate::core::nhi::NhiRiskKind| {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.risk_kind == kind)
+            .count()
+    };
+    let unused_scope_count: usize = details
+        .iter()
+        .map(|item| item.unused_declared_scopes.len())
+        .sum();
+    let high_risk_permission_count = details
+        .iter()
+        .filter(|item| {
+            item.risk_flags
+                .contains(&crate::core::nhi::NhiRiskKind::ScopeDrift)
+        })
+        .count();
+
+    let mut out = serde_json::to_value(&report)
+        .map_err(|e| IpcError::storage(format!("序列化 NHI 治理报告失败: {e}")))?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("mode".to_string(), json!("nhi_drift"));
+        obj.insert("zero_plaintext".to_string(), json!(true));
+        obj.insert(
+            "expiring_soon_days".to_string(),
+            json!(crate::core::nhi::EXPIRING_SOON_DAYS),
+        );
+        if let Some(pid) = locked_profile_id {
+            obj.insert("boundary_profile_id".to_string(), json!(pid));
+        }
+        obj.insert(
+            "expired_count".to_string(),
+            json!(count_kind(crate::core::nhi::NhiRiskKind::Expired)),
+        );
+        obj.insert(
+            "expiring_soon_count".to_string(),
+            json!(count_kind(crate::core::nhi::NhiRiskKind::ExpiringSoon)),
+        );
+        obj.insert(
+            "scope_drift_count".to_string(),
+            json!(count_kind(crate::core::nhi::NhiRiskKind::ScopeDrift)),
+        );
+        obj.insert(
+            "high_risk_permission_count".to_string(),
+            json!(high_risk_permission_count),
+        );
+        obj.insert(
+            "unused_declared_scope_count".to_string(),
+            json!(unused_scope_count),
+        );
+        obj.insert("identities".to_string(), Value::Array(identities));
+    }
+    Ok(out)
 }
 
 fn find_string_field(node: &Value, keys: &[&str]) -> Option<String> {
@@ -1724,6 +1814,22 @@ pub fn vault_compile(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> 
         .unwrap_or("node")
         .trim()
         .to_ascii_lowercase();
+    let rotation_entity_id: Option<String> = if target == "rotation_playbook" {
+        Some(
+            args.get("entity_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    IpcError::invalid_argument(
+                        "vault.compile(rotation_playbook) 缺少 entity_id",
+                    )
+                })?
+                .to_string(),
+        )
+    } else {
+        None
+    };
     let project_name = args
         .get("project_name")
         .and_then(|v| v.as_str())
@@ -1887,6 +1993,29 @@ pub fn vault_compile(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> 
                 ));
             }
             items.join("\n")
+        }
+        "rotation_playbook" => {
+            let entity_id = rotation_entity_id
+                .as_deref()
+                .ok_or_else(|| {
+                    IpcError::invalid_argument(
+                        "vault.compile(rotation_playbook) 缺少 entity_id",
+                    )
+                })?;
+            let playbook = crate::core::nhi::build_rotation_playbook_readonly(
+                db.conn(),
+                entity_id,
+                0,
+            )?;
+            let mut value = serde_json::to_value(playbook)
+                .map_err(|e| IpcError::storage(format!("序列化轮换剧本失败: {e}")))?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("auto_rotate".to_string(), json!(false));
+                obj.insert("plaintext_included".to_string(), json!(false));
+                obj.insert("double_phase_overlap_required".to_string(), json!(true));
+            }
+            serde_json::to_string_pretty(&value)
+                .map_err(|e| IpcError::storage(format!("格式化轮换剧本失败: {e}")))?
         }
         "agents_md" => {
             let var_list = bindings

@@ -71,6 +71,8 @@
     program: string | null;
     sessionScope: string | null;
     sessionHash: string | null;
+    isProd: boolean;
+    argvFull: string[] | null;
   }
 
   function extractAvMarker(summary: string, key: string): string | null {
@@ -96,6 +98,20 @@
     return "each";
   }
 
+  function decodeArgvB64(raw: string | null): string[] | null {
+    if (!raw) return null;
+    try {
+      const b64 = raw.replace(/-/g, "+").replace(/_/g, "/");
+      const binary = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+      const parsed: unknown = JSON.parse(
+        new TextDecoder().decode(Uint8Array.from(binary, (ch) => ch.charCodeAt(0))),
+      );
+      return Array.isArray(parsed) && parsed.every((part) => typeof part === "string") ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
   function tierLabelFor(tier: ApprovalTierLabel, isZh: boolean): string {
     if (tier === "session") {
       return isZh ? "会话租约·绑定精确参数" : "Session lease · exact binding";
@@ -112,6 +128,7 @@
       typeof activeMcpAuth.action_summary === "string" ? activeMcpAuth.action_summary : "";
     const tier = parseApprovalTier(extractAvMarker(rawSummary, "tier"));
     const argvRaw = extractAvMarker(rawSummary, "argv_sha256");
+    const isProd = extractAvMarker(rawSummary, "env") === "PROD";
     const stripped = stripAvMarkers(rawSummary);
     const projection: McpAuthProjection = {
       tier,
@@ -123,6 +140,8 @@
       program: extractAvMarker(rawSummary, "program"),
       sessionScope: extractAvMarker(rawSummary, "session_scope"),
       sessionHash: extractAvMarker(rawSummary, "session_hash"),
+      isProd,
+      argvFull: isProd ? decodeArgvB64(extractAvMarker(rawSummary, "argv_b64")) : null,
     };
     return projection;
   });
@@ -133,6 +152,7 @@
     Boolean(
       authProjection &&
         authProjection.tier === "session" &&
+        !authProjection.isProd &&
         !authProjection.amountMajor &&
         authProjection.sessionScope &&
         authProjection.sessionHash,
@@ -435,6 +455,7 @@
 {#if activeMcpAuth && activeMcpSecs > 0}
   <div
     class="notice-bar mcp-auth-bar"
+    class:prod-brake={authProjection?.isProd}
     class:stacked={Boolean(appState.notice) || auditAlertVisible}
     role="alert"
     aria-live="assertive"
@@ -447,6 +468,9 @@
     </span>
     <div class="nb-copy">
       <strong>{activeMcpAuth.client_name}</strong>
+      {#if authProjection?.isProd}
+        <span class="nb-tier f-mono" data-approval-tier="prod" data-prod-env-badge="true">[PROD]</span>
+      {/if}
       {#if authProjection}
         <span
           class="nb-tier f-mono"
@@ -478,6 +502,9 @@
             data-amount-major={authProjection.amountMajor}
             title={zh ? "主单位金额（amount_major，与 amount_minor 双栏校核）" : "Major-unit amount (amount_major, reconciled with amount_minor)"}
           >{authProjection.amountMajor}</span>
+        {/if}
+        {#if authProjection.isProd && authProjection.argvFull}
+          <div class="nb-prod-argv f-mono" data-prod-argv="true">argv {JSON.stringify(authProjection.argvFull)}</div>
         {/if}
       {/if}
       <span class="nb-ttl f-mono">{activeMcpSecs}s</span>
@@ -683,7 +710,11 @@
   }
   .mcp-auth-bar { border-bottom-color: var(--gold); box-shadow: inset 0 -1px 0 rgba(216, 166, 72, 0.22); }
   .mcp-auth-bar.stacked { top: auto; }
+  .mcp-auth-bar.prod-brake { height: auto; min-height: 38px; padding-top: 6px; padding-bottom: 6px; border-bottom-color: var(--warn); }
+  .mcp-auth-bar.prod-brake .nb-copy { flex-wrap: wrap; align-items: center; row-gap: 4px; }
   .nb-icon.mcp { color: var(--gold); }
+  .nb-copy .nb-tier[data-approval-tier="prod"] { color: var(--warn); border-color: var(--warn); }
+  .nb-prod-argv { flex-basis: 100%; min-width: 0; color: var(--warn); font-size: 10.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
   .nb-ttl { color: var(--gold); font-size: 11px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
   .nb-mask { color: var(--warn); font-size: 10.5px; flex-shrink: 0; }
   .nb-close {
