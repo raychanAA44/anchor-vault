@@ -81,7 +81,14 @@ fn cli_binary_on_path(tool: CodingToolId) -> bool {
         CodingToolId::OpenCode => &["opencode", "opencode.exe", "opencode.cmd"],
         CodingToolId::Codex => &["codex", "codex.exe", "codex.cmd"],
         CodingToolId::Cline => &["cline", "cline.exe", "cline.cmd"],
-        CodingToolId::VscodeCopilot => &["code", "code.exe", "code.cmd"],
+        CodingToolId::VscodeCopilot => &[
+            "code",
+            "code.exe",
+            "code.cmd",
+            "copilot",
+            "copilot.exe",
+            "copilot.cmd",
+        ],
         CodingToolId::Goose => &["goose", "goose.exe", "goose.cmd"],
         CodingToolId::OpenClaw => &["openclaw", "openclaw.exe", "openclaw.cmd"],
         CodingToolId::Hermes => &["hermes", "hermes.exe", "hermes.cmd"],
@@ -103,6 +110,10 @@ fn is_tool_installed(paths: &CodingHostPaths, tool: CodingToolId, probe_path: bo
     if paths.tool_config_dir(tool).exists() {
         return true;
     }
+    if tool == CodingToolId::VscodeCopilot && paths.home_dir.join(".copilot").exists() {
+        // 仅安装 Copilot CLI（无 VS Code 的 %APPDATA%\Code\User）时也须可检测并装配用户级 Hook。
+        return true;
+    }
     if paths
         .tool_mcp_config_candidates(tool)
         .iter()
@@ -115,37 +126,202 @@ fn is_tool_installed(paths: &CodingHostPaths, tool: CodingToolId, probe_path: bo
 
 fn hook_entry_has_shield(val: &Value) -> Option<String> {
     let hooks = val.get("hooks")?.as_object()?;
-    for key in [
-        "PreToolUse",
-        "preToolUse",
-        "pre_tool_use",
-        "PostToolUse",
-        "postToolUse",
-        "post_tool_use",
-    ] {
-        if let Some(arr) = hooks.get(key).and_then(|v| v.as_array()) {
-            for item in arr {
-                if item
-                    .get(SHIELD_MARKER_KEY)
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
-                        return Some(cmd.to_string());
-                    }
-                    if let Some(inner) = item.get("hooks").and_then(|v| v.as_array()) {
-                        for h in inner {
-                            if let Some(cmd) = h.get("command").and_then(|v| v.as_str()) {
-                                return Some(cmd.to_string());
-                            }
+    for events in hooks.values().filter_map(|v| v.as_array()) {
+        for item in events {
+            if item
+                .get(SHIELD_MARKER_KEY)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
+                    return Some(cmd.to_string());
+                }
+                if let Some(inner) = item.get("hooks").and_then(|v| v.as_array()) {
+                    for h in inner {
+                        if let Some(cmd) = h.get("command").and_then(|v| v.as_str()) {
+                            return Some(cmd.to_string());
                         }
                     }
-                    return Some(String::new());
                 }
+                return Some(String::new());
             }
         }
     }
     None
+}
+
+fn marked_shield_entries(root: &Value) -> Vec<&Value> {
+    let mut entries = Vec::new();
+    let Some(hooks) = root.get("hooks").and_then(|v| v.as_object()) else {
+        return entries;
+    };
+    for events in hooks.values() {
+        let Some(items) = events.as_array() else {
+            continue;
+        };
+        for item in items {
+            if item
+                .get(SHIELD_MARKER_KEY)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                entries.push(item);
+            }
+        }
+    }
+    entries
+}
+
+/// 既有四强各自要求由宿主在失败/超时时实际遵守的 Fail-Closed 键。
+/// 缺失时只做降级告警（不自动把第三方文件改成另一个键）。
+fn fail_closed_key_warning(tool: CodingToolId, root: &Value) -> Option<&'static str> {
+    let required = match tool {
+        CodingToolId::ClaudeCode | CodingToolId::Codex => "onFailure",
+        CodingToolId::Cursor => "failClosed",
+        CodingToolId::Goose => "on_failure",
+        _ => return None,
+    };
+    let entries = marked_shield_entries(root);
+    if entries.is_empty() {
+        return None;
+    }
+    let all_ok = entries.iter().all(|item| match tool {
+        CodingToolId::Cursor => {
+            item.get("failClosed").and_then(|v| v.as_bool()) == Some(true)
+        }
+        CodingToolId::Goose => {
+            item.get("on_failure").and_then(|v| v.as_str()) == Some("block")
+        }
+        CodingToolId::ClaudeCode | CodingToolId::Codex => {
+            let outer_ok =
+                item.get("onFailure").and_then(|v| v.as_str()) == Some("block");
+            let inner_ok = item
+                .get("hooks")
+                .and_then(|v| v.as_array())
+                .is_some_and(|inner| {
+                    !inner.is_empty()
+                        && inner.iter().all(|hook| {
+                            hook.get("onFailure").and_then(|v| v.as_str()) == Some("block")
+                        })
+                });
+            outer_ok && inner_ok
+        }
+        _ => true,
+    });
+    (!all_ok).then_some(required)
+}
+
+fn host_command_matches_template(item: &Value, host_arg: &str) -> bool {
+    let command_ok = |command: &str| {
+        command.contains("--coding-guard") && command.contains(host_arg)
+    };
+    let command = item.get("command").and_then(|v| v.as_str());
+    if !command.is_some_and(command_ok) {
+        return false;
+    }
+    if host_arg == "--host copilot" {
+        return item
+            .get("windows")
+            .and_then(|v| v.as_str())
+            .is_some_and(command_ok);
+    }
+    true
+}
+
+/// 新宿主必须全量装配其必需事件，且命令明确路由到该宿主协议。
+fn host_hook_contract_ok(tool: CodingToolId, root: &Value) -> bool {
+    let Some(hooks) = root.get("hooks").and_then(|v| v.as_object()) else {
+        return matches!(
+            tool,
+            CodingToolId::ClaudeCode
+                | CodingToolId::Cursor
+                | CodingToolId::Codex
+                | CodingToolId::Goose
+                | CodingToolId::OpenCode
+                | CodingToolId::Cline
+                | CodingToolId::OpenClaw
+                | CodingToolId::Hermes
+        );
+    };
+    let marked = |item: &Value| {
+        item.get(SHIELD_MARKER_KEY).and_then(|v| v.as_bool()) == Some(true)
+    };
+    match tool {
+        CodingToolId::Windsurf => [
+            "pre_read_code",
+            "pre_write_code",
+            "pre_run_command",
+            "pre_mcp_tool_use",
+        ]
+        .iter()
+        .all(|event| {
+            hooks
+                .get(*event)
+                .and_then(|v| v.as_array())
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        marked(item)
+                            && host_command_matches_template(item, "--host windsurf")
+                    })
+                })
+        }),
+        CodingToolId::VscodeCopilot => hooks
+            .get("preToolUse")
+            .and_then(|v| v.as_array())
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    marked(item) && host_command_matches_template(item, "--host copilot")
+                })
+            }),
+        _ => true,
+    }
+}
+
+fn json_has_hook_configuration(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => {
+            for (key, child) in obj {
+                if key.to_ascii_lowercase().contains("hook") {
+                    let non_empty = match child {
+                        Value::Null => false,
+                        Value::Bool(v) => *v,
+                        Value::String(v) => !v.trim().is_empty(),
+                        Value::Array(v) => !v.is_empty(),
+                        Value::Object(v) => !v.is_empty(),
+                        Value::Number(_) => true,
+                    };
+                    if non_empty {
+                        return true;
+                    }
+                }
+                if json_has_hook_configuration(child) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(items) => items.iter().any(json_has_hook_configuration),
+        _ => false,
+    }
+}
+
+/// 仅探测 Devin Local 是否有 Hook 配置；永不读取/修改其内容，也不自动写该文件。
+fn devin_local_hook_configured(paths: &CodingHostPaths) -> bool {
+    [
+        paths
+            .home_dir
+            .join(".config")
+            .join("devin")
+            .join("config.json"),
+        paths.appdata_dir.join("devin").join("config.json"),
+    ]
+    .iter()
+    .any(|path| {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|value| json_has_hook_configuration(&value))
+    })
 }
 
 fn command_binary_exists(cmd: &str) -> bool {
@@ -182,7 +358,7 @@ pub fn detect_coding_tools(
         let hook_path = paths.tool_hook_config_path(tool);
         let protection_tier = tool.protection_tier();
         let supports_native_hook = tool.supports_native_hook();
-        let capabilities = tool.capabilities();
+        let mut capabilities = tool.capabilities();
         let capability_summary = tool.capability_summary().to_string();
 
         if !installed {
@@ -269,6 +445,9 @@ pub fn detect_coding_tools(
 
         let mut shield_cmd: Option<String> = None;
         let mut error_kind: Option<String> = None;
+        let mut fail_closed_warning: Option<&'static str> = None;
+        let mut dual_hook_conflict = false;
+        let mut host_contract_incomplete = false;
         if hook_path.exists() {
             if let Ok(meta) = fs::metadata(&hook_path) {
                 if meta.permissions().readonly() {
@@ -279,6 +458,12 @@ pub fn detect_coding_tools(
                 Ok(raw) => match serde_json::from_str::<Value>(&raw) {
                     Ok(val) => {
                         shield_cmd = hook_entry_has_shield(&val);
+                        fail_closed_warning = fail_closed_key_warning(tool, &val);
+                        if shield_cmd.is_some() && !host_hook_contract_ok(tool, &val) {
+                            host_contract_incomplete = true;
+                            error_kind
+                                .get_or_insert_with(|| "shield_contract_incomplete".to_string());
+                        }
                     }
                     Err(_) => {
                         error_kind.get_or_insert_with(|| "parse_failed".to_string());
@@ -288,6 +473,12 @@ pub fn detect_coding_tools(
                     error_kind.get_or_insert_with(|| "locked_by_process".to_string());
                 }
             }
+        }
+        if tool == CodingToolId::Windsurf && hook_path.exists() && devin_local_hook_configured(paths) {
+            dual_hook_conflict = true;
+        }
+        if fail_closed_warning.is_some() {
+            error_kind.get_or_insert_with(|| "fail_open_risk".to_string());
         }
 
         let broken_shield = error_kind.is_some()
@@ -309,7 +500,7 @@ pub fn detect_coding_tools(
             ToolProtectionStatus::Unprotected
         };
 
-        let summary_message = match status {
+        let mut summary_message = match status {
             ToolProtectionStatus::Protected => {
                 format!("{} 已受无密运行态护盾保护", tool.display_name())
             }
@@ -325,6 +516,26 @@ pub fn detect_coding_tools(
                 format!("{} 尚未开启运行态护盾", tool.display_name())
             }
         };
+        if let Some(required_key) = fail_closed_warning {
+            capabilities.push(format!("health_warning:fail_closed:{required_key}"));
+            summary_message.push_str(&format!(
+                " 降级告警：{} 缺少有效的 Fail-Closed 键 {}，当前运行态存在 Fail-Open 风险。",
+                tool.display_name(),
+                required_key
+            ));
+        }
+        if dual_hook_conflict {
+            capabilities.push("health_warning:dual_hook_conflict:windsurf_devin".to_string());
+            summary_message.push_str(
+                " 双配重复触发冲突预警：同时检测到 Windsurf 与 Devin Local Hook 配置；未自动改写 Devin 配置。",
+            );
+        }
+        if host_contract_incomplete {
+            capabilities.push("health_warning:shield_contract_incomplete".to_string());
+            summary_message.push_str(
+                " 降级告警：宿主必需 Hook 事件或 --host 协议命令不完整，当前运行态未满足强保护契约。",
+            );
+        }
 
         installed_list.push(CodingToolStatusDto {
             tool_id: tool.as_str().to_string(),
@@ -425,7 +636,9 @@ pub fn install_coding_shield(
     let root_obj = root_val
         .as_object_mut()
         .ok_or_else(|| IpcError::validation_failed("目标配置文件根节点必须是 JSON 对象"))?;
-    if matches!(tool, CodingToolId::Cursor) && !root_obj.contains_key("version") {
+    if matches!(tool, CodingToolId::Cursor | CodingToolId::VscodeCopilot)
+        && !root_obj.contains_key("version")
+    {
         root_obj.insert("version".to_string(), json!(1));
     }
 
@@ -458,7 +671,16 @@ pub fn install_coding_shield(
         Ok(())
     }
 
-    let guard_cmd = format!("{} --coding-guard", quote_cli_arg(guard_bin_path));
+    let host_suffix = match tool {
+        CodingToolId::Windsurf => " --host windsurf",
+        CodingToolId::VscodeCopilot => " --host copilot",
+        _ => "",
+    };
+    let guard_cmd = format!(
+        "{} --coding-guard{}",
+        quote_cli_arg(guard_bin_path),
+        host_suffix
+    );
     let claude_style_entry = |matcher: &str| {
         json!({
             SHIELD_MARKER_KEY: true,
@@ -478,7 +700,7 @@ pub fn install_coding_shield(
             let flat = json!({
                 SHIELD_MARKER_KEY: true,
                 "command": guard_cmd.clone(),
-                "onFailure": "block"
+                "failClosed": true
             });
             upsert_shield_entry(hooks_obj, "preToolUse", flat.clone())?;
             upsert_shield_entry(hooks_obj, "postToolUse", flat)?;
@@ -499,10 +721,34 @@ pub fn install_coding_shield(
             let flat = json!({
                 SHIELD_MARKER_KEY: true,
                 "command": guard_cmd.clone(),
-                "onFailure": "block"
+                "on_failure": "block"
             });
             upsert_shield_entry(hooks_obj, "pre_tool_use", flat.clone())?;
             upsert_shield_entry(hooks_obj, "post_tool_use", flat)?;
+        }
+        CodingToolId::Windsurf => {
+            let flat = json!({
+                SHIELD_MARKER_KEY: true,
+                "command": guard_cmd.clone()
+            });
+            for event in [
+                "pre_read_code",
+                "pre_write_code",
+                "pre_run_command",
+                "pre_mcp_tool_use",
+            ] {
+                upsert_shield_entry(hooks_obj, event, flat.clone())?;
+            }
+        }
+        CodingToolId::VscodeCopilot => {
+            let flat = json!({
+                SHIELD_MARKER_KEY: true,
+                "type": "command",
+                "command": guard_cmd.clone(),
+                "windows": guard_cmd.clone(),
+                "timeout": 30
+            });
+            upsert_shield_entry(hooks_obj, "preToolUse", flat)?;
         }
         _ => unreachable!(),
     }
@@ -528,6 +774,19 @@ pub fn install_coding_shield(
         now_ms,
     )?;
 
+    let mut message = format!("{} 运行态护盾已装配", tool.display_name());
+    if let Some(required_key) = fail_closed_key_warning(tool, &root_val) {
+        message.push_str(&format!(
+            "；安装自检降级告警：Fail-Closed 键 {} 缺失或不符合要求，当前配置可能 Fail-Open",
+            required_key
+        ));
+    }
+    if tool == CodingToolId::Windsurf && devin_local_hook_configured(paths) {
+        message.push_str(
+            "；双配重复触发冲突预警：检测到 Devin Local Hook 配置，未自动改写其文件",
+        );
+    }
+
     Ok(ShieldActionResultDto {
         tool_id: tool.as_str().to_string(),
         status: ToolProtectionStatus::Protected,
@@ -535,7 +794,7 @@ pub fn install_coding_shield(
         backup_path: Some(backup_ref),
         restored_exact_bytes: false,
         audit_seq: audit.seq,
-        message: format!("{} 运行态护盾已装配", tool.display_name()),
+        message,
     })
 }
 

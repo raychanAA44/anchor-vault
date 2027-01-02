@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 
+use anchor_shield_core::guard_eval::CodingGuardHost;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -40,6 +41,8 @@ const MAX_SCAN_DEPTH: usize = 12;
 thread_local! {
     static SELECTED_ENV: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    static SELECTED_CODING_GUARD_HOST: std::cell::Cell<CodingGuardHost> =
+        const { std::cell::Cell::new(CodingGuardHost::Auto) };
 }
 
 fn selected_env() -> Option<String> {
@@ -48,6 +51,14 @@ fn selected_env() -> Option<String> {
 
 fn set_selected_env(value: Option<String>) {
     SELECTED_ENV.with(|slot| *slot.borrow_mut() = value);
+}
+
+fn coding_guard_host() -> CodingGuardHost {
+    SELECTED_CODING_GUARD_HOST.with(|slot| slot.get())
+}
+
+fn set_coding_guard_host(host: CodingGuardHost) {
+    SELECTED_CODING_GUARD_HOST.with(|slot| slot.set(host));
 }
 
 #[cfg(windows)]
@@ -258,7 +269,7 @@ fn print_usage() {
           anchor-mcp-bridge [--stdio] [--env <dev|staging|prod>] [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
           anchor-mcp-bridge --doctor [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
           anchor-mcp-bridge --inject-env <KEY=av://entity_id/field> [--env <dev|staging|prod>] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
-          anchor-mcp-bridge --coding-guard [--stdio] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>]\n\
+          anchor-mcp-bridge --coding-guard [--host <auto|claude|cursor|codex|goose|windsurf|devin|copilot>] [--stdio] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>]\n\
             (PreToolUse + PostToolUse + UserPromptSubmit; auto-loads .avignore from event cwd/process cwd)\n\
           anchor-mcp-bridge --git-pre-commit [--repo <dir>] [--json]\n\
           anchor-mcp-bridge --install-git-hook [--repo <dir>] [--uninstall]\n\
@@ -300,6 +311,7 @@ where
     let mut env_name: Option<String> = None;
     let mut doctor = false;
     let mut coding_guard = false;
+    let mut coding_guard_host = CodingGuardHost::Auto;
     let mut scan_dir: Option<String> = None;
     let mut json_output = false;
     let mut inject_envs: Vec<(String, String)> = Vec::new();
@@ -321,6 +333,13 @@ where
             }
             "--coding-guard" => {
                 coding_guard = true;
+            }
+            "--host" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "missing value for --host".to_string())?;
+                coding_guard_host = CodingGuardHost::parse(&raw)
+                    .ok_or_else(|| format!("unsupported --host value: {raw}"))?;
             }
             "--git-pre-commit" => {
                 git_pre_commit = true;
@@ -469,6 +488,10 @@ where
         seal_field = Some(field);
         seal_service = service;
     }
+    if !coding_guard && coding_guard_host != CodingGuardHost::Auto {
+        return Err("--host requires --coding-guard".to_string());
+    }
+    set_coding_guard_host(coding_guard_host);
 
     let resolved_client_id = client_id.or_else(|| env_lookup(ENV_CLIENT_ID));
     let resolved_token = env_lookup(&token_env_name);
@@ -2425,16 +2448,18 @@ fn main() -> ExitCode {
         use std::io::Read as _;
         let mut raw = String::new();
         let _ = io::stdin().read_to_string(&mut raw);
-        // evaluate_coding_guard_event 支持 PreToolUse 与 UserPromptSubmit/prompt-submit 别名事件，
-        // 并按事件 cwd（缺省为当前进程工作目录）自动加载 .avignore 误报排除清单。
-        let decision = anchor_shield_core::evaluate_coding_guard_event(&raw);
-        if decision.blocked {
-            if let Ok(json_str) = serde_json::to_string(&decision) {
-                eprintln!("{json_str}");
-            }
-            return ExitCode::from(2);
+        // 宿主协议适配全部下沉 anchor-shield-core；侧车只做极薄 host/stdio/退码路由。
+        let result = anchor_shield_core::guard_eval::evaluate_coding_guard_host(
+            &raw,
+            coding_guard_host(),
+        );
+        if let Some(stderr) = result.stderr.as_deref() {
+            eprintln!("{stderr}");
         }
-        return ExitCode::SUCCESS;
+        if let Some(stdout) = result.stdout.as_deref() {
+            println!("{stdout}");
+        }
+        return ExitCode::from(result.exit_code);
     }
 
     if !config.inject_envs.is_empty() {
@@ -2555,6 +2580,44 @@ mod tests {
         assert_eq!(cfg.endpoint, r"\\.\pipe\custom-mcp");
         assert_eq!(cfg.client_id.as_deref(), Some("cursor-ide"));
         assert_eq!(cfg.handshake_token.as_deref(), Some("avm_custom_999"));
+    }
+
+    #[test]
+    fn parse_args_from_wires_coding_guard_host_and_rejects_bad_values() {
+        let cfg = parse_args_from(
+            vec![
+                "--coding-guard".to_string(),
+                "--host".to_string(),
+                "windsurf".to_string(),
+            ],
+            |_| None,
+        )
+        .expect("parse ok")
+        .expect("some config");
+        assert!(cfg.coding_guard);
+        assert_eq!(coding_guard_host(), CodingGuardHost::Windsurf);
+
+        let _ = parse_args_from(vec!["--coding-guard".to_string()], |_| None)
+            .expect("parse ok")
+            .expect("some config");
+        assert_eq!(coding_guard_host(), CodingGuardHost::Auto);
+
+        assert!(parse_args_from(
+            vec![
+                "--coding-guard".to_string(),
+                "--host".to_string(),
+                "unknown-host".to_string(),
+            ],
+            |_| None,
+        )
+        .unwrap_err()
+        .contains("unsupported --host"));
+        assert!(parse_args_from(
+            vec!["--host".to_string(), "copilot".to_string()],
+            |_| None,
+        )
+        .unwrap_err()
+        .contains("--coding-guard"));
     }
 
     #[test]

@@ -110,15 +110,14 @@ impl CodingToolId {
 
     pub fn protection_tier(self) -> ProtectionTier {
         match self {
-            Self::ClaudeCode | Self::Cursor | Self::Codex | Self::Goose => {
-                ProtectionTier::NativeRuntimeHook
-            }
-            Self::Windsurf
-            | Self::OpenCode
-            | Self::Cline
-            | Self::VscodeCopilot
-            | Self::OpenClaw
-            | Self::Hermes => ProtectionTier::TakeoverAndGuidance,
+            Self::ClaudeCode
+            | Self::Cursor
+            | Self::Codex
+            | Self::Goose
+            | Self::Windsurf
+            | Self::VscodeCopilot => ProtectionTier::NativeRuntimeHook,
+            Self::OpenCode | Self::Hermes => ProtectionTier::ConditionalRuntimeHook,
+            Self::Cline | Self::OpenClaw => ProtectionTier::TakeoverAndGuidance,
         }
     }
 
@@ -128,9 +127,22 @@ impl CodingToolId {
 
     pub fn capabilities(self) -> Vec<String> {
         match self.protection_tier() {
-            ProtectionTier::NativeRuntimeHook => vec![
-                "native_pre_tool_hook".to_string(),
-                "native_post_tool_hook".to_string(),
+            ProtectionTier::NativeRuntimeHook => {
+                let has_post_hook = matches!(
+                    self,
+                    Self::ClaudeCode | Self::Cursor | Self::Codex | Self::Goose
+                );
+                let mut capabilities = vec!["native_pre_tool_hook".to_string()];
+                if has_post_hook {
+                    capabilities.push("native_post_tool_hook".to_string());
+                }
+                capabilities.push("config_takeover".to_string());
+                capabilities.push("dlp_scan".to_string());
+                capabilities
+            }
+            ProtectionTier::ConditionalRuntimeHook => vec![
+                "conditional_runtime_hook_template".to_string(),
+                "sha256_pin_required".to_string(),
                 "config_takeover".to_string(),
                 "dlp_scan".to_string(),
             ],
@@ -143,12 +155,27 @@ impl CodingToolId {
     }
 
     pub fn capability_summary(self) -> &'static str {
-        match self.protection_tier() {
-            ProtectionTier::NativeRuntimeHook => {
-                "支持原生运行态拦截钩子（文件读取硬阻断）+ 明文配置接管 + DLP 巡检"
+        match self {
+            Self::ClaudeCode | Self::Cursor | Self::Codex | Self::Goose => {
+                "原生运行态拦截钩子（文件读取硬阻断）+ 明文配置接管 + DLP 巡检；四项强保护须核验 Fail-Closed 键。"
             }
-            ProtectionTier::TakeoverAndGuidance => {
-                "不支持原生运行态拦截钩子（禁止污染原配置）；支持第三方明文配置接管 + AGENTS.md 规范引导"
+            Self::Windsurf => {
+                "Windsurf Cascade 原生运行态 Hook（pre_read_code / pre_write_code / pre_run_command / pre_mcp_tool_use；阻断、畸形 JSON、内部异常均 exit 2）。兼容 Devin Local 的 PreToolUse deny JSON，但不代写 Devin 配置。"
+            }
+            Self::VscodeCopilot => {
+                "VS Code Copilot 原生 preToolUse Hook（纯内存判定；阻断时 stdout 单行 permissionDecision=deny JSON + exit 2）。严防工作区 .vscode/settings.json 篡改 chat.tools.autoApprove / chat.useHooks。"
+            }
+            Self::Hermes => {
+                "条件式外挂 Hook 模板（仅人工安装，须对脚本/桥做 SHA-256 钉选并强制 HERMES_SAFE_MODE=1）。子代理拥有独立权限，且无互动 ask 逃逸路径仍须人工兜底；不冒充强隔离。"
+            }
+            Self::OpenCode => {
+                "条件式 Shell Hook 模板（仅人工安装，须对脚本/桥做 SHA-256 钉选）。子代理拥有独立权限，且无互动 ask 逃逸路径仍须人工兜底；不冒充强隔离。"
+            }
+            Self::Cline => {
+                "Windows 端文件式 Hook 不受支持；仅靠 Layer 2 mcp.json 密文接管 + av:// 净室 + Git pre-commit 防护与 AGENTS.md 引导。"
+            }
+            Self::OpenClaw => {
+                "createHookRunner 默认 catchErrors:true，属 Fail-Open；仅靠 Layer 2 mcp.json 密文接管 + av:// 净室 + Git pre-commit 防护与 AGENTS.md 引导。"
             }
         }
     }
@@ -159,6 +186,7 @@ impl CodingToolId {
 #[serde(rename_all = "snake_case")]
 pub enum ProtectionTier {
     NativeRuntimeHook,
+    ConditionalRuntimeHook,
     TakeoverAndGuidance,
 }
 
@@ -244,10 +272,10 @@ impl CodingHostPaths {
                 .join("settings")
                 .join("cline_mcp_settings.json"),
             CodingToolId::VscodeCopilot => self
-                .appdata_dir
-                .join("Code")
-                .join("User")
-                .join("mcp.json"),
+                .home_dir
+                .join(".copilot")
+                .join("hooks")
+                .join("anchor-vault.json"),
             CodingToolId::Goose => self
                 .home_dir
                 .join(".config")

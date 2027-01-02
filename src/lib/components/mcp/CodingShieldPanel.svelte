@@ -67,6 +67,7 @@
       (t) =>
         t.protection_tier === "native_runtime_hook" &&
         t.supports_native_hook &&
+        t.status === "protected" &&
         t.runtime_hook_active,
     ).length,
   );
@@ -108,6 +109,20 @@
     return tool.protection_tier === "native_runtime_hook" && tool.supports_native_hook;
   }
 
+  function isConditionalHookTool(tool: CodingToolStatusDto): boolean {
+    return tool.protection_tier === "conditional_runtime_hook";
+  }
+
+  function hasHealthWarning(tool: CodingToolStatusDto): boolean {
+    return tool.capabilities.some((capability) => capability.startsWith("health_warning:"));
+  }
+
+  function tierLabel(tool: CodingToolStatusDto): string {
+    if (isNativeHookCapable(tool)) return zh ? "原生运行态防护" : "Native Runtime Guard";
+    if (isConditionalHookTool(tool)) return zh ? "条件式运行时护盾" : "Conditional Runtime Guard";
+    return zh ? "配置托管 + 规范引导" : "Takeover & Guidance";
+  }
+
   function toolBadgeInfo(tool: CodingToolStatusDto): {
     label: string;
     tone: "ok" | "warn" | "err" | "neutral";
@@ -138,6 +153,12 @@
         tone: "neutral",
       };
     }
+    if (isConditionalHookTool(tool)) {
+      return {
+        label: zh ? "仅条件模板，非强隔离" : "Conditional template, not strong isolation",
+        tone: "neutral",
+      };
+    }
     // 诚实分级：不支持原生运行态钩子的工具绝不展示“运行态拦截已开启”假绿灯
     return {
       label: zh ? "配置托管 + 规范引导" : "Takeover & guidance",
@@ -151,9 +172,14 @@
         ? "支持原生运行态拦截，可在 AI 读取敏感文件前直接阻断；同时支持明文配置托管与敏感巡检。"
         : "Supports native runtime interception before sensitive file reads, plus config takeover and DLP scan.";
     }
+    if (isConditionalHookTool(tool)) {
+      return zh
+        ? "条件式运行时护盾：只提供经人工 SHA-256 钉选的最小外挂/Shell Hook 模板，须自行承担宿主边界；不自动安装，也不冒充强隔离。"
+        : "Conditional runtime guard: a manually hash-pinned minimal plugin/shell hook template only. Not auto-installed and not strong isolation.";
+    }
     return zh
-      ? "该工具不支持原生运行态拦截，不会修改其原生配置；建议通过明文配置托管与 AGENTS.md 规范协同防护。"
-      : "No native runtime hook supported; original tool config stays untouched. Protect via config takeover and AGENTS.md rules.";
+      ? "该工具在 Windows 端不适用强运行态拦截；依托 Layer 2 mcp.json 密文接管、av:// 净室与 Git pre-commit 防护。"
+      : "No strong Windows runtime hook. Protect via Layer 2 mcp.json encrypted takeover, av:// cleanroom and Git pre-commit.";
   }
 
   async function refreshTools(silent = false): Promise<void> {
@@ -205,11 +231,15 @@
           ? await installCodingShield(tool.tool_id)
           : await uninstallCodingShield(tool.tool_id);
       await refreshTools(true);
+      const warningNotice =
+        mode === "install" && (res.message.includes("预警") || res.message.includes("告警"))
+          ? ` · ${res.message}`
+          : "";
       showToast(
         mode === "install"
           ? (zh
-              ? `已为 ${tool.display_name} 开启运行态护盾（原配置已加密备份）`
-              : `Enabled runtime guard for ${tool.display_name} (encrypted backup saved)`)
+              ? `已为 ${tool.display_name} 开启运行态护盾（原配置已加密备份）${warningNotice}`
+              : `Enabled runtime guard for ${tool.display_name} (encrypted backup saved)${warningNotice}`)
           : (zh
               ? `已卸载 ${tool.display_name} 护盾${res.restored_exact_bytes ? "，原配置已无损还原" : ""}`
               : `Removed guard for ${tool.display_name}${res.restored_exact_bytes ? " (original config restored)" : ""}`),
@@ -435,18 +465,50 @@
                   <span
                     class="cs-tier-tag"
                     class:native={nativeCapable}
+                    class:conditional={isConditionalHookTool(tool)}
                   >
-                    {nativeCapable
-                      ? (zh ? "原生运行态防护" : "Native Runtime Guard")
-                      : (zh ? "配置托管 + 规范引导" : "Takeover & Guidance")}
+                    {tierLabel(tool)}
                   </span>
                 </div>
                 <span class="cs-status-pill" data-tone={badge.tone}>{badge.label}</span>
               </div>
 
               <p class="cs-card-desc">{toolTierDescription(tool)}</p>
+              <p class="cs-tier-honest">{tool.capability_summary}</p>
 
-              {#if tool.status === "config_error"}
+              <div class="cs-evidence-row" aria-label={zh ? "三态证据" : "Three-state evidence"}>
+                <span class="cs-evidence-chip" class:on={tool.installed}>
+                  <b>{zh ? "已检测" : "Detected"}</b>
+                  <small>{tool.config_paths.length > 0
+                    ? (zh ? `已定位 ${tool.config_paths.length} 处配置` : `${tool.config_paths.length} config paths`)
+                    : (zh ? "已发现宿主安装" : "Host installation found")}</small>
+                </span>
+                <span class="cs-evidence-chip" class:on={tool.backup_available}>
+                  <b>{zh ? "已接管" : "Taken over"}</b>
+                  <small>{tool.backup_available
+                    ? (zh ? "加密接管备份存在" : "Encrypted takeover backup")
+                    : (zh ? "尚未接管" : "Not taken over")}</small>
+                </span>
+                <span
+                  class="cs-evidence-chip"
+                  class:on={isNativeHookCapable(tool) && tool.runtime_hook_active && tool.status === "protected"}
+                >
+                  <b>{zh ? "运行态生效" : "Runtime active"}</b>
+                  <small>{isNativeHookCapable(tool) && tool.runtime_hook_active && tool.status === "protected"
+                    ? (zh ? "Hook 已装配且键体检通过" : "Hook loaded and key check passed")
+                    : isConditionalHookTool(tool)
+                      ? (zh ? "仅模板，不计运行态" : "Template only, not runtime")
+                      : isNativeHookCapable(tool)
+                        ? (zh ? "未就绪或已降级" : "Not ready or degraded")
+                        : (zh ? "不计入运行态" : "Not runtime")}</small>
+                </span>
+              </div>
+
+              {#if hasHealthWarning(tool)}
+                <div class="cs-inline-warn" role="alert">{tool.summary_message}</div>
+              {/if}
+
+              {#if tool.status === "config_error" && !hasHealthWarning(tool)}
                 <div class="cs-inline-warn" role="status">
                   {zh
                     ? "检测到该工具配置文件格式或读取异常，建议先核查原文件完整性后再启用防护或托管。"
@@ -564,10 +626,12 @@
             {#each uninstalledTools as tool (tool.tool_id)}
               <div class="cs-uninstalled-item">
                 <span class="cs-tool-name">{tool.display_name}</span>
-                <span class="cs-tier-tag" class:native={isNativeHookCapable(tool)}>
-                  {isNativeHookCapable(tool)
-                    ? (zh ? "原生运行态防护" : "Native Guard")
-                    : (zh ? "配置托管 + 规范引导" : "Takeover & Rules")}
+                <span
+                  class="cs-tier-tag"
+                  class:native={isNativeHookCapable(tool)}
+                  class:conditional={isConditionalHookTool(tool)}
+                >
+                  {tierLabel(tool)}
                 </span>
               </div>
             {/each}
@@ -860,6 +924,11 @@
     color: var(--gold);
     background: var(--act);
   }
+  .cs-tier-tag.conditional {
+    border-color: var(--warn);
+    color: var(--warn);
+    background: var(--bg-1);
+  }
   .cs-status-pill {
     font-size: 10.5px;
     padding: 1px 7px;
@@ -894,6 +963,43 @@
     font-size: 11px;
     line-height: 1.48;
     color: var(--t-3);
+  }
+  .cs-tier-honest {
+    margin: 0;
+    font-size: 10.5px;
+    line-height: 1.46;
+    color: var(--t-4);
+  }
+  .cs-evidence-row {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .cs-evidence-chip {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    flex: 1 1 128px;
+    min-width: 0;
+    padding: 4px 6px;
+    border: 1px solid var(--l-2);
+    border-radius: 6px;
+    background: var(--bg-1);
+    color: var(--t-4);
+    font-size: 10px;
+    line-height: 1.28;
+  }
+  .cs-evidence-chip b {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--t-3);
+  }
+  .cs-evidence-chip.on {
+    border-color: var(--l-g);
+    color: var(--t-2);
+  }
+  .cs-evidence-chip.on b {
+    color: var(--ok);
   }
   .cs-inline-warn {
     padding: 5px 7px;
