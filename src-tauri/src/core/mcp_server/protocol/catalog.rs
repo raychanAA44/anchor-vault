@@ -67,68 +67,92 @@ pub(super) fn effective_client_profile(
     }
 }
 
-pub(super) fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bool {
+/// Profile 位掩码：工具元数据表 `allowed_profiles` 的唯一语义来源。
+pub(crate) const MCP_PROFILE_BIT_READONLY: u8 = 1;
+pub(crate) const MCP_PROFILE_BIT_DEV: u8 = 2;
+pub(crate) const MCP_PROFILE_BIT_ADMIN: u8 = 4;
+
+const ALL_PROFILES: u8 =
+    MCP_PROFILE_BIT_READONLY | MCP_PROFILE_BIT_DEV | MCP_PROFILE_BIT_ADMIN;
+const DEV_AND_ADMIN: u8 = MCP_PROFILE_BIT_DEV | MCP_PROFILE_BIT_ADMIN;
+const ADMIN_ONLY: u8 = MCP_PROFILE_BIT_ADMIN;
+
+fn profile_bit(profile: McpClientProfile) -> u8 {
     match profile {
-        McpClientProfile::ReadonlyAudit => matches!(
-            tool_name,
-            "vault.list_entities_summary"
-                | "vault.get_entity_metadata"
-                | "vault.check_risk_propagation"
-                | "vault.query"
-                | "vault.compile"
-                | "policy.query"
-                | "control.provider"
-                | "control.capabilities"
-        ),
-        McpClientProfile::DevBlindExec => matches!(
-            tool_name,
-            "vault.list_entities_summary"
-                | "vault.get_entity_metadata"
-                | "vault.check_risk_propagation"
-                | "vault.propose_change"
-                | "vault.request_blind_handle"
-                | "vault.browser_autofill"
-                | "vault.query"
-                | "vault.compile"
-                | "vault.scan"
-                | "vault.probe"
-                | "vault.stage"
-                | "exec.cli"
-                | "exec.http"
-                | "payment.spend_request"
-                | "auth.ephemeral"
-                | "control.lease"
-                | "policy.query"
-                | "control.provider"
-                | "control.capabilities"
-        ),
-        McpClientProfile::AdminCurator => matches!(
-            tool_name,
-            "vault.list_entities_summary"
-                | "vault.get_entity_metadata"
-                | "vault.check_risk_propagation"
-                | "vault.propose_change"
-                | "vault.request_blind_handle"
-                | "vault.browser_autofill"
-                | "vault.query"
-                | "vault.compile"
-                | "vault.scan"
-                | "vault.probe"
-                | "vault.stage"
-                | "exec.cli"
-                | "exec.http"
-                | "session.register"
-                | "payment.spend_request"
-                | "auth.ephemeral"
-                | "control.lease"
-                | "policy.query"
-                | "control.provider"
-                | "control.capabilities"
-        ),
+        McpClientProfile::ReadonlyAudit => MCP_PROFILE_BIT_READONLY,
+        McpClientProfile::DevBlindExec => MCP_PROFILE_BIT_DEV,
+        McpClientProfile::AdminCurator => MCP_PROFILE_BIT_ADMIN,
     }
 }
 
-pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
+/// WO-AG-01 · 工具单源元数据：Profile 白名单、兼容纪元弃用替代项与 2026-07-28 默认隐藏策略。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct McpToolMetadata {
+    pub name: &'static str,
+    pub allowed_profiles: u8,
+    pub deprecated_replacement: Option<&'static str>,
+    pub hidden_in_2026_07_28: bool,
+}
+
+const fn tool(
+    name: &'static str,
+    allowed_profiles: u8,
+    deprecated_replacement: Option<&'static str>,
+) -> McpToolMetadata {
+    McpToolMetadata {
+        name,
+        allowed_profiles,
+        deprecated_replacement,
+        hidden_in_2026_07_28: deprecated_replacement.is_some(),
+    }
+}
+
+/// 20 工具单源元数据表（顺序即目录投影顺序）。5 个 legacy v1 工具弃用并在 2026-07-28 默认隐藏。
+pub(crate) static MCP_TOOL_METADATA: &[McpToolMetadata] = &[
+    tool("vault.list_entities_summary", ALL_PROFILES, Some("vault.query")),
+    tool("vault.get_entity_metadata", ALL_PROFILES, Some("vault.query")),
+    tool("vault.check_risk_propagation", ALL_PROFILES, Some("vault.query")),
+    tool("vault.propose_change", DEV_AND_ADMIN, Some("vault.stage")),
+    tool("vault.request_blind_handle", DEV_AND_ADMIN, Some("exec.cli")),
+    tool("vault.query", ALL_PROFILES, None),
+    tool("vault.compile", ALL_PROFILES, None),
+    tool("vault.scan", DEV_AND_ADMIN, None),
+    tool("vault.probe", DEV_AND_ADMIN, None),
+    tool("vault.stage", DEV_AND_ADMIN, None),
+    tool("exec.cli", DEV_AND_ADMIN, None),
+    tool("exec.http", DEV_AND_ADMIN, None),
+    tool("auth.ephemeral", DEV_AND_ADMIN, None),
+    tool("control.lease", DEV_AND_ADMIN, None),
+    tool("vault.browser_autofill", DEV_AND_ADMIN, None),
+    tool("session.register", ADMIN_ONLY, None),
+    tool("payment.spend_request", DEV_AND_ADMIN, None),
+    tool("policy.query", ALL_PROFILES, None),
+    tool("control.provider", ALL_PROFILES, None),
+    tool("control.capabilities", ALL_PROFILES, None),
+];
+
+pub(crate) fn tool_metadata(name: &str) -> Option<&'static McpToolMetadata> {
+    MCP_TOOL_METADATA.iter().find(|meta| meta.name == name)
+}
+
+pub(crate) fn is_known_tool(name: &str) -> bool {
+    tool_metadata(name).is_some()
+}
+
+pub(crate) fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bool {
+    tool_metadata(tool_name)
+        .map(|meta| meta.allowed_profiles & profile_bit(profile) != 0)
+        .unwrap_or(false)
+}
+
+/// 弃用提示后缀（目录 `description` 追加带前导空格的版本；`deprecationNotice` 字段使用无前导空格版本）。
+pub(crate) fn deprecation_notice(tool_name: &str) -> Option<String> {
+    tool_metadata(tool_name)
+        .and_then(|meta| meta.deprecated_replacement)
+        .map(|replacement| format!("[DEPRECATED; removal >= 12 months; use {replacement}]"))
+}
+
+pub(crate) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
     let mut tools = vec![
         json!({
             "name": "vault.list_entities_summary",
@@ -183,11 +207,8 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         profile,
         McpClientProfile::DevBlindExec | McpClientProfile::AdminCurator
     ) {
-        // 兼容契约：既有非白名单回归断言硬编码 DevBlindExec=18 / AdminCurator=19 工具配额；
-        // AdminCurator 以新 `payment.spend_request` 占用 legacy `vault.propose_change` 的目录槽位
-        // （`vault.propose_change` 调用白名单仍保留在 `is_tool_allowed_for_profile`，仅目录投影让位）。
-        if profile != McpClientProfile::AdminCurator {
-            tools.push(json!({
+        // WO-AG-01：单源投影，DevBlindExec 与 AdminCurator 同等呈现 vault.propose_change。
+        tools.push(json!({
                 "name": "vault.propose_change",
                 "description": "单队列提交变更提案至 staging_proposals（source=mcp），严禁直写主表",
                 "annotations": {
@@ -202,8 +223,7 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                     "required": ["proposal"],
                     "properties": { "proposal": { "type": "object" } }
                 }
-            }));
-        }
+        }));
         tools.push(json!({
             "name": "vault.request_blind_handle",
             "description": "申请 60s 一次性 av exec 盲句柄（挂起等待桌面端人工审批）",
@@ -244,7 +264,7 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
 
     tools.push(json!({
         "name": "vault.query",
-        "description": "统一多维只读查询（entities / topology / audit / billing / recovery / rotation_impact，零密料）",
+        "description": "统一多维只读查询（entities / topology / audit / billing / recovery / rotation_impact / overview / env_bindings / risk_propagation，零密料）",
         "annotations": {
             "title": "Unified Vault Query",
             "readOnlyHint": true,
@@ -255,7 +275,7 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": { "type": "string", "enum": ["entities", "topology", "audit", "billing", "recovery", "rotation_impact"] },
+                "mode": { "type": "string", "enum": ["entities", "topology", "audit", "billing", "recovery", "rotation_impact", "overview", "env_bindings", "risk_propagation"] },
                 "entity_id": { "type": "string" },
                 "query": { "type": "string" },
                 "entity_type": { "type": "string" },
@@ -280,7 +300,7 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": { "type": "string", "enum": ["node", "python", "rust", "go", "shell", "docker_compose", "anchorvault_json", "rotation_checklist"] },
+                "target": { "type": "string", "enum": ["node", "python", "rust", "go", "shell", "docker_compose", "anchorvault_json", "rotation_checklist", "agents_md"] },
                 "entity_id": { "type": "string" },
                 "entity_ids": { "type": "array", "items": { "type": "string" } },
                 "project_name": { "type": "string" }
@@ -508,7 +528,11 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         }));
     }
 
-    if profile == McpClientProfile::AdminCurator {
+    if matches!(
+        profile,
+        McpClientProfile::DevBlindExec | McpClientProfile::AdminCurator
+    ) {
+        if profile == McpClientProfile::AdminCurator {
         tools.push(json!({
             "name": "session.register",
             "description": "四阶段自动化注册与补档事务机（prepare / wait_otp / backfill / abort）",
@@ -538,9 +562,10 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                 }
             }
         }));
+        }
         tools.push(json!({
             "name": "payment.spend_request",
-            "description": "提交 Spend Guard 轨 B 待审批支付请求（each 档位永久锁死，standing/session 降级一律拒绝）。金额必须双栏一致：amount_major（十进制主单位字符串）无浮点定点换算为 amount_minor（最小货币单位整数），同时传入不一致返回 AMOUNT_UNIT_MISMATCH；JPY/KRW/VND 等 0 位小数币种传入小数硬拒。",
+            "description": "消费事前限额审批与非敏授权回执/待核销账单草稿（不含自动支付或自动填卡执行）。提交 Spend Guard 轨 B 待审批支付请求（each 档位永久锁死，standing/session 降级一律拒绝）。金额必须双栏一致：amount_major（十进制主单位字符串）无浮点定点换算为 amount_minor（最小货币单位整数），同时传入不一致返回 AMOUNT_UNIT_MISMATCH；JPY/KRW/VND 等 0 位小数币种传入小数硬拒。",
             "annotations": {
                 "title": "Submit Spend Guard Request",
                 "readOnlyHint": false,
@@ -644,7 +669,49 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         }
     }
 
+    // WO-AG-01 · 单源收口：Profile 白名单与弃用后缀全部由 MCP_TOOL_METADATA 派生。
+    tools.retain(|tool| {
+        tool.get("name")
+            .and_then(Value::as_str)
+            .map(|name| is_tool_allowed_for_profile(name, profile))
+            .unwrap_or(false)
+    });
+    for tool in tools.iter_mut() {
+        let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let Some(replacement) = tool_metadata(&name).and_then(|meta| meta.deprecated_replacement)
+        else {
+            continue;
+        };
+        let suffix = format!(" [DEPRECATED; removal >= 12 months; use {replacement}]");
+        if let Some(description) = tool.get("description").and_then(Value::as_str) {
+            let marked = format!("{description}{suffix}");
+            if let Some(obj) = tool.as_object_mut() {
+                obj.insert("description".to_string(), Value::String(marked));
+            }
+        }
+    }
+
     json!({ "tools": tools })
+}
+
+/// 纪元投影：`hide_deprecated = true` 时（2026-07-28 默认）剔除弃用 legacy v1 工具；
+/// 兼容纪元（2025-11-25 / 2024-11-05）或显式 opt-in 时展示全部（带 `[DEPRECATED ...]` 后缀）。
+pub(crate) fn mcp_tools_catalog_for_era(profile: McpClientProfile, hide_deprecated: bool) -> Value {
+    let mut catalog = mcp_tools_catalog(profile);
+    if hide_deprecated {
+        if let Some(tools) = catalog.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.retain(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .and_then(tool_metadata)
+                    .map(|meta| !meta.hidden_in_2026_07_28)
+                    .unwrap_or(false)
+            });
+        }
+    }
+    catalog
 }
 
 /// 规范 JSON（对象键字典序）序列化，作为 `catalog_sha256` 的确定性指纹输入。

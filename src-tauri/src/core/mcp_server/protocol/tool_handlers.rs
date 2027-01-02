@@ -1,7 +1,9 @@
 //! MCP `tools/call` 工具执行分发与 `coding_shield/resolve_env` 专用解析通道。
 
 use super::*;
-use super::catalog::{effective_client_profile, is_tool_allowed_for_profile, mcp_tools_catalog};
+use super::catalog::{
+    effective_client_profile, is_known_tool, is_tool_allowed_for_profile, mcp_tools_catalog,
+};
 use super::dispatch::{boundary_locked_profile_id, ensure_argument_entities_visible_in_locked_profile, ensure_entity_visible_in_locked_profile, session_scoped_entities_summary};
 use crate::core::storage::sqlcipher::enter_query_only_scope;
 
@@ -418,28 +420,7 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                 return jsonrpc_err(id, -32001, &err);
             }
 
-            let is_known_tool = matches!(
-                tool_name,
-                "vault.list_entities_summary"
-                    | "vault.get_entity_metadata"
-                    | "vault.check_risk_propagation"
-                    | "vault.propose_change"
-                    | "vault.request_blind_handle"
-                    | "vault.query"
-                    | "vault.scan"
-                    | "vault.probe"
-                    | "vault.stage"
-                    | "vault.compile"
-                    | "policy.query"
-                    | "control.provider"
-                    | "exec.cli"
-                    | "exec.http"
-                    | "session.register"
-                    | "payment.spend_request"
-                    | "auth.ephemeral"
-                    | "control.lease"
-                    | "control.capabilities"
-            );
+            let is_known_tool = is_known_tool(tool_name);
             if is_known_tool && !is_tool_allowed_for_profile(tool_name, effective_profile) {
                 manager.record_audit(
                     now_ms,

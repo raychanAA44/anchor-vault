@@ -30,6 +30,32 @@ impl Drop for MaskingResetGuard {
     }
 }
 
+/// 进程级全局状态（`STEP_API_KEY` 环境变量 / 防窥遮蔽模式）测试串行锁。
+static STEP_API_KEY_ENV_LOCK: Mutex<()> = Mutex::new(());
+static MASKING_MODE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// 测试内注入 `STEP_API_KEY` 哨兵值；无论正常结束还是 panic 都恢复原值。
+struct StepApiKeyEnvGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl StepApiKeyEnvGuard {
+    fn set(sentinel: &str) -> Self {
+        let previous = std::env::var_os("STEP_API_KEY");
+        std::env::set_var("STEP_API_KEY", sentinel);
+        Self { previous }
+    }
+}
+
+impl Drop for StepApiKeyEnvGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(previous) => std::env::set_var("STEP_API_KEY", previous),
+            None => std::env::remove_var("STEP_API_KEY"),
+        }
+    }
+}
+
 fn temp_vault_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "anchor_vault_ai_prov_{tag}_{}_{}",
@@ -89,6 +115,9 @@ fn l2_airlock_tokenizes_secrets_rehydrates_staging_proposal_and_zeroizes() {
 
 #[test]
 fn full_privacy_mask_blocks_l2_but_allows_l1_loopback() {
+    let _mask_lock = MASKING_MODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _reset = MaskingResetGuard;
     crate::commands_ch02::set_masking_mode_inner(crate::commands_ch02::V6MaskingMode::Full)
         .unwrap();
@@ -345,4 +374,92 @@ fn daily_token_limit_blocks_when_exceeded_and_persists_trace() {
 
     runtime.lock();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 红队回归：即使进程环境注入 `STEP_API_KEY`，未绑定金库凭据实体的外部 Provider
+/// （Step-5 与普通外部模型）也必须在 `prepare_provider_invocation` 阶段硬失败，
+/// 错误中不得出现哨兵值，且不得产出任何 `PreparedAiInvocation`（零外连）。
+#[test]
+fn unbound_external_providers_ignore_step_api_key_env_and_fail_closed() {
+    const SENTINEL: &str = "av-redteam-step5-env-sentinel-9f3c2a7e-DO-NOT-USE";
+
+    let _mask_lock = MASKING_MODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _env_lock = STEP_API_KEY_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _mask_reset = MaskingResetGuard;
+    crate::commands_ch02::set_masking_mode_inner(crate::commands_ch02::V6MaskingMode::Balanced)
+        .expect("reset masking mode to balanced");
+    let _env_guard = StepApiKeyEnvGuard::set(SENTINEL);
+
+    let dir = temp_vault_dir("cred_missing");
+    let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+    let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+    let now_ms = 1_762_000_000_000;
+
+    runtime
+        .with_session(|session| {
+            for (tag, model_id) in [("Step-5", "step-5"), ("GPT-4o", "gpt-4o")] {
+                let provider = repo_ai::upsert_ai_provider(
+                    &session.db,
+                    &UpsertAiProviderRequest {
+                        id: None,
+                        name: format!("RedTeam Unbound {tag}"),
+                        protocol: AiProviderProtocol::OpenaiCompat,
+                        base_url: "https://api.example.com/v1".to_string(),
+                        model_id: model_id.to_string(),
+                        fast_model_id: None,
+                        credential_entity_id: None,
+                        proxy_mode: AiProxyMode::Direct,
+                        proxy_url: None,
+                        timeout_ms: Some(5_000),
+                        max_tokens: Some(256),
+                        daily_token_limit: Some(2_000),
+                        is_default: false,
+                        enabled: true,
+                        sync_scope: AiProviderSyncScope::LocalOnly,
+                    },
+                    now_ms,
+                )?;
+
+                let result = super::prepare_provider_invocation(
+                    session,
+                    &provider,
+                    "system",
+                    "user",
+                    None,
+                    now_ms,
+                );
+                let err = match result {
+                    Ok(_) => panic!(
+                        "unbound public provider {model_id} must not produce a PreparedAiInvocation"
+                    ),
+                    Err(err) => err,
+                };
+
+                assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+                assert_eq!(err.detail.as_deref(), Some("PROVIDER_CREDENTIAL_MISSING"));
+                assert!(
+                    err.message.contains("credential_entity_id"),
+                    "missing-credential error must name credential_entity_id: {}",
+                    err.message
+                );
+                assert!(
+                    !err.message.contains(SENTINEL),
+                    "STEP_API_KEY sentinel leaked into error message for {model_id}"
+                );
+                assert!(
+                    !err.message.to_ascii_lowercase().contains("av-redteam"),
+                    "STEP_API_KEY sentinel prefix leaked into error message for {model_id}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    runtime.lock();
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(_env_guard);
 }
